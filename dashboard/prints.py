@@ -1,16 +1,18 @@
 """3D prints of rides: a relief map with the route raised on it, or the stage profile as a standing plaque.
 
 Every part is a separate closed solid with its own filament number, so a multi-color printer
-can print it as is. Terrain heights come from the Terrain Tiles open data set on AWS.
+can print it as is. Terrain heights come from Mapterhorn, or from the Terrain Tiles open data set on AWS when it's down.
 """
-import io, json, math, os, re, struct, unicodedata, zipfile
+import io, json, math, os, re, struct, time, unicodedata, zipfile
 from concurrent.futures import ThreadPoolExecutor
 import manifold3d as m3
 import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
-TILES = os.environ.get("TERRAIN_URL", "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png")
+# Where heights come from, best first: (short name, address, pixels per tile, largest zoom, zoom covered everywhere)
+SOURCES = [("mh-", os.environ.get("TERRAIN_URL", "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp"), 512, 15, 12),
+           ("", os.environ.get("TERRAIN_BACKUP_URL", "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"), 256, 14, 14)]
 CACHE = os.environ.get("CACHE_DIR", "/cache")
 FONT = os.environ.get("FONT", "/web/overpass.woff2")
 FONT_CJK = os.environ.get("FONT_CJK", "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf")
@@ -23,6 +25,10 @@ PLAQUE = 15.0         # mm: its height
 GAP = .2              # mm: space on each side of a glued-in piece
 CRISP = .9            # how much ridges and valleys are sharpened. 0 leaves the land as measured.
 R = 6371008.8
+
+
+class SourceDown(Exception):
+    """A terrain source isn't answering, so the next one should be tried for the whole map."""
 
 
 class PrintError(Exception):
@@ -49,49 +55,72 @@ class Projection:
 
 
 # ---------- terrain ----------
-def tile(z, x, y):
-    name = os.path.join(CACHE, f"{z}-{x}-{y}.png")
+def tile(source, z, x, y):
+    name, url, size, _, everywhere = SOURCES[source]
+    path = os.path.join(CACHE, f"{name}{z}-{x}-{y}.png")
     try:
-        with open(name, "rb") as f:
+        with open(path, "rb") as f:
             data = f.read()
     except OSError:
-        r = requests.get(TILES.format(z=z, x=x, y=y), timeout=30)
-        if r.status_code in (403, 404):
-            return np.zeros((256, 256), np.float32)
-        r.raise_for_status()
-        data = r.content
+        for last in (False, True):
+            try:
+                r = requests.get(url.format(z=z, x=x, y=y), timeout=20, headers={"User-Agent": "immichcyclist/1.0 (self-hosted ride dashboard)"})
+                if r.status_code < 500 and r.status_code != 429:
+                    break
+            except requests.RequestException:
+                pass
+            if last:
+                raise SourceDown
+            time.sleep(1)
+        if r.status_code in ((204, 404) if name else (403, 404)):
+            data = b""                                                         # sea, or no finer data here
+        elif r.status_code != 200:
+            raise SourceDown
+        else:
+            data = r.content
         os.makedirs(CACHE, exist_ok=True)
-        tmp = f"{name}.{os.getpid()}"
+        tmp = f"{path}.{os.getpid()}"
         with open(tmp, "wb") as f:
             f.write(data)
-        os.replace(tmp, name)
-    a = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"), np.float32)
-    return a[..., 0] * 256 + a[..., 1] + a[..., 2] / 256 - 32768
+        os.replace(tmp, path)
+    if data:
+        try:
+            a = np.asarray(Image.open(io.BytesIO(data)).convert("RGB"), np.float32)
+        except OSError:
+            os.remove(path)
+            raise SourceDown
+        return a[..., 0] * 256 + a[..., 1] + a[..., 2] / 256 - 32768
+    if z <= everywhere:
+        return np.zeros((size, size), np.float32)
+    whole, half = tile(source, z - 1, x // 2, y // 2), size // 2                # enlarge the coarser tile
+    part = np.pad(whole, 1, mode="edge")[(y % 2) * half:(y % 2) * half + half + 2, (x % 2) * half:(x % 2) * half + half + 2]
+    at = (np.arange(size) + .5) / 2 + .5
+    i, f = np.floor(at).astype(int), (at % 1).astype(np.float32)
+    rows = part[i] * (1 - f)[:, None] + part[i + 1] * f[:, None]
+    return rows[:, i] * (1 - f) + rows[:, i + 1] * f
 
 
-def heights(lat, lon, spacing, middle):
+def heights(lat, lon, spacing, middle, source=0):
     """Meters above sea level at each point. spacing: meters between points. middle: the map's latitude, so every tile of it uses the same data."""
+    size, most = SOURCES[source][2:4]
     mid = math.radians(float(np.clip(middle, -80, 80)))
-    z = int(np.clip(math.ceil(math.log2(156543 * math.cos(mid) / spacing)), 1, 14))
+    z = int(np.clip(math.ceil(math.log2(40075017 / size * math.cos(mid) / spacing)), 0, most))
     lon = np.where(lon - np.median(lon) > 180, lon - 360, np.where(lon - np.median(lon) < -180, lon + 360, lon))
     s = np.sin(np.radians(np.clip(lat, -85, 85)))
     while True:
-        n = 256 * 2 ** z
+        n = size * 2 ** z
         px, py = (lon + 180) / 360 * n - .5, (.5 - np.log((1 + s) / (1 - s)) / (4 * math.pi)) * n - .5
-        x0, x1, y0, y1 = int(np.floor(px.min() / 256)), int(np.floor((px.max() + 1) / 256)), int(np.floor(max(py.min(), 0) / 256)), int(np.floor((py.max() + 1) / 256))
-        if (x1 - x0 + 1) * (y1 - y0 + 1) <= 64 or z == 1:
+        x0, x1, y0, y1 = int(np.floor(px.min() / size)), int(np.floor((px.max() + 1) / size)), int(np.floor(max(py.min(), 0) / size)), int(np.floor((py.max() + 1) / size))
+        if (x1 - x0 + 1) * (y1 - y0 + 1) * size * size <= 64 * 65536 or z == 0:
             break
         z -= 1
     side = 2 ** z
     jobs = [(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
-    mosaic = np.zeros(((y1 - y0 + 1) * 256, (x1 - x0 + 1) * 256), np.float32)
-    try:
-        with ThreadPoolExecutor(8) as pool:
-            for (x, y), t in zip(jobs, pool.map(lambda j: tile(z, j[0] % side, min(max(j[1], 0), side - 1)), jobs)):
-                mosaic[(y - y0) * 256:(y - y0 + 1) * 256, (x - x0) * 256:(x - x0 + 1) * 256] = t
-    except requests.RequestException:
-        raise PrintError("The terrain service isn't answering. Check your internet connection, then try again.")
-    fx, fy = np.clip(px - x0 * 256, 0, mosaic.shape[1] - 1.001), np.clip(py - y0 * 256, 0, mosaic.shape[0] - 1.001)
+    mosaic = np.zeros(((y1 - y0 + 1) * size, (x1 - x0 + 1) * size), np.float32)
+    with ThreadPoolExecutor(8) as pool:
+        for (x, y), t in zip(jobs, pool.map(lambda j: tile(source, z, j[0] % side, min(max(j[1], 0), side - 1)), jobs)):
+            mosaic[(y - y0) * size:(y - y0 + 1) * size, (x - x0) * size:(x - x0 + 1) * size] = t
+    fx, fy = np.clip(px - x0 * size, 0, mosaic.shape[1] - 1.001), np.clip(py - y0 * size, 0, mosaic.shape[0] - 1.001)
     i, j = fx.astype(int), fy.astype(int)
     fx, fy = fx - i, fy - j
     return ((mosaic[j, i] * (1 - fx) + mosaic[j, i + 1] * fx) * (1 - fy) + (mosaic[j + 1, i] * (1 - fx) + mosaic[j + 1, i + 1] * fx) * fy).astype(np.float64)
@@ -314,10 +343,12 @@ def busiest(tracks):
 class Scene:
     """A piece of the world laid out in millimeters, ready to be cut into prints."""
 
-    def __init__(self, tracks, spots, long, width=None, depth=None, hill=None, base=BASE, outline=None, world=(), pad=None, extra=(0, 0)):
+    def __init__(self, tracks, spots, long, width=None, depth=None, hill=None, base=BASE, outline=None, world=(), pad=None, extra=(0, 0), source=0):
         """long, width, depth: finished size in mm. extra: how much of that the frame and title take up."""
         if not tracks:
             raise PrintError("There are no routes to print here yet.")
+        self.source, self.gap = source, GAP
+        self.days, self.steep, self.lakes, self.rivers, self.flags, self.wants = [], [], [], [], [], []
         width, depth = width and width - extra[0], depth and depth - extra[1]
         every = np.array([(lat, lon) for rings in outline for lon, lat in rings[0]] if outline else [p[:2] for t in tracks for p in t])
         lon0 = np.median(every[:, 1])
@@ -383,7 +414,7 @@ class Scene:
         reach = 2.5 / cell                                                     # sharpen against the land 2.5 mm around on the print
         more = math.ceil(3 * reach) + 1                                        # extra all round, so neighboring tiles come out the same
         gx, gy = np.meshgrid(x0 + np.arange(-more, nx + 1 + more) * step, y0 + np.arange(-more, ny + 1 + more) * step)
-        ground = blur(heights(*self.proj.to_latlon(gx, gy), step, math.degrees(self.proj.lat)))
+        ground = blur(heights(*self.proj.to_latlon(gx, gy), step, math.degrees(self.proj.lat), self.source))
         ground = sharpen(np.maximum(ground, -5), reach)[more:-more, more:-more]
         shape = (ny, nx)
         if self.outline:
@@ -423,35 +454,104 @@ class Scene:
 
 
     # ----- terrain in four colors, with the route as its own piece -----
-    def path(self, fine):
-        """The route seen from above, with a round bulge at each photo spot, as a flat shape in map mm."""
-        if fine not in self.paths:
-            grid, turn, segs = (.2, 16, set()) if fine else (.5, 8, set())
-            for t in self.route:                                               # roads ridden many times count once
-                q = np.round(t / grid).astype(int)
-                q = q[np.r_[True, (np.diff(q, axis=0) != 0).any(1)]]
-                segs |= {(a, b) if a < b else (b, a) for a, b in zip(map(tuple, q[:-1].tolist()), map(tuple, q[1:].tolist()))}
-            w, shapes = self.wide / 2, []
-            for (ax, ay), (bx, by) in segs:
-                ax, ay, bx, by = ax * grid, ay * grid, bx * grid, by * grid
-                a = math.atan2(by - ay, bx - ax) + math.pi / 2
-                arc = lambda x, y, a: [(x + w * math.cos(a + math.pi * k / turn * 2), y + w * math.sin(a + math.pi * k / turn * 2)) for k in range(turn // 2 + 1)]
-                shapes.append(arc(ax, ay, a) + arc(bx, by, a + math.pi))
-            spots = [m3.CrossSection.circle(self.bulge, 32).translate(tuple(p)) for p in self.spots]
-            flat = m3.CrossSection(shapes) if shapes else m3.CrossSection()
-            flat = m3.CrossSection.batch_boolean([flat, *spots], m3.OpType.Add)
-            flat = flat.offset(.6, m3.JoinType.Round).offset(-.6, m3.JoinType.Round).simplify(.03)      # close slivers too thin to print
-            rings = [q for q in flat.to_polygons() if area(np.asarray(q).tolist()) > 0 or abs(area(np.asarray(q).tolist())) > 5]
-            self.paths[fine] = m3.CrossSection(rings) if rings else flat
+    def trace(self, lines, fine, wide=None):
+        """Lines on the map as a flat shape in map mm, the width of the route."""
+        grid, turn, segs = (.2, 16, set()) if fine else (.5, 8, set())
+        for t in lines:                                                        # roads ridden many times count once
+            q = np.round(np.asarray(t) / grid).astype(int)
+            q = q[np.r_[True, (np.diff(q, axis=0) != 0).any(1)]]
+            segs |= {(a, b) if a < b else (b, a) for a, b in zip(map(tuple, q[:-1].tolist()), map(tuple, q[1:].tolist()))}
+        w, shapes = (wide or self.wide) / 2, []
+        for (ax, ay), (bx, by) in segs:
+            ax, ay, bx, by = ax * grid, ay * grid, bx * grid, by * grid
+            a = math.atan2(by - ay, bx - ax) + math.pi / 2
+            arc = lambda x, y, a: [(x + w * math.cos(a + math.pi * k / turn * 2), y + w * math.sin(a + math.pi * k / turn * 2)) for k in range(turn // 2 + 1)]
+            shapes.append(arc(ax, ay, a) + arc(bx, by, a + math.pi))
+        return tidy_shape(m3.CrossSection(shapes)) if shapes else m3.CrossSection()
+
+    def groups(self, fine):
+        """The route as pieces to print: [(name, slot, flat shape)], none overlapping. Photo spots are round bulges."""
+        if fine in self.paths:
+            return self.paths[fine]
+        if self.days:
+            out, used = [], m3.CrossSection()
+            for k, (name, lines) in enumerate(self.days):
+                shape = self.trace(lines, fine)
+                out.append((name, 10 + k % 4, shape - used.offset(self.gap, m3.JoinType.Round)))
+                used = used + shape
+        else:
+            whole = self.trace(self.route, fine)
+            steep = self.trace(self.steep, fine) ^ whole if self.steep else m3.CrossSection()
+            out = [("Route", 5, whole - steep.offset(self.gap, m3.JoinType.Round) if self.steep else whole)] + ([("Steep climbs", 8, steep)] if self.steep else [])
+        for p in self.spots:
+            dot = m3.CrossSection.circle(self.bulge, 32).translate(tuple(p))
+            k = max(range(len(out)), key=lambda k: (out[k][2] ^ dot).area())
+            others = [g[2] for i, g in enumerate(out) if i != k]
+            dot = dot - m3.CrossSection.batch_boolean(others, m3.OpType.Add).offset(self.gap, m3.JoinType.Round) if others else dot
+            out[k] = (*out[k][:2], out[k][2] + dot)
+        self.paths[fine] = [(n, c, tidy_shape(g, 0)) for n, c, g in out]
         return self.paths[fine]
 
+    def add_places(self, found, metric, flags):
+        """Lakes, rivers and pass flags from places.near()."""
+        for outer, holes in found["lakes"]:
+            shape = m3.CrossSection([wound(self.mm(q).tolist()) for q in outer])
+            if holes:
+                shape = shape - m3.CrossSection([wound(self.mm(q).tolist()) for q in holes])
+            shape = shape.offset(-.35, m3.JoinType.Round).offset(.35, m3.JoinType.Round).simplify(.04)
+            if shape.area() > 14:
+                ring = np.concatenate([np.asarray(q) for q in shape.to_polygons()])
+                shore = self.altitude(ring[::max(1, len(ring) // 300)])
+                self.lakes.append((shape, float(np.quantile(shore, .25))))
+        named = {}
+        for k, (name, line) in enumerate(found["rivers"]):                     # the longest rivers on this map, so grooves don't fill it
+            q = self.mm(line)
+            inside = ((q > -5) & (q < (self.W + 5, self.D + 5))).all(1)
+            step = np.hypot(*np.diff(q, axis=0).T)
+            got = named.setdefault(name or k, [0.0, []])
+            got[0] += float(step[inside[1:] & inside[:-1]].sum())
+            got[1].append(q)
+        for long, lines in sorted(named.values(), key=lambda v: -v[0])[:40]:
+            if long > 12:
+                self.rivers += lines
+        if flags:
+            trail = np.concatenate(self.route)
+            for lat, lon, name, high in found["passes"]:
+                p = self.mm([(lat, lon)])[0]
+                d = np.hypot(*(trail - p).T)
+                if d.min() / self.scale < 250:                                 # you rode over it
+                    self.wants.append((trail[d.argmin()], name, high if high is not None else float(self.altitude(p, 30)[0]), metric))
+            self.wants.sort(key=lambda w: -w[2])
+
+    def altitude(self, points, spacing=None):
+        """Meters above sea level at points on the map, by default as finely as the map itself."""
+        p = np.asarray(points, float).reshape(-1, 2)
+        lat, lon = self.proj.to_latlon(self.x0 + p[:, :1] / self.scale, self.y0 + p[:, 1:] / self.scale)
+        return heights(lat, lon, spacing or .7 / self.scale, math.degrees(self.proj.lat), self.source)[:, 0]
+
+    def plant(self, regions, metric):
+        """Finds room for the flags, each fully inside one of the printed regions."""
+        whole = self.trace(self.route, False).offset(self.gap + .2, m3.JoinType.Round)
+        regions = [g.offset(-.8, m3.JoinType.Miter) for g in regions]
+        for at, name, high, _ in self.wants:
+            if len(self.flags) >= 8 or any(math.hypot(f["near"][0] - at[0], f["near"][1] - at[1]) < 8 for f in self.flags):
+                continue
+            for far, a in ((f, a) for f in (3.2, 4.2, 5.5, 7) for a in range(0, 360, 20)):      # the nearest free spot beside the route
+                x, y = at[0] + far * math.cos(math.radians(a)), at[1] + far * math.sin(math.radians(a))
+                foot = m3.CrossSection.square((3, 3), True).translate((x, y))
+                if any((foot ^ g).area() > 8.99 for g in regions) and (foot ^ whole).is_empty() and all((foot ^ q).is_empty() for q, _ in self.lakes) \
+                        and all(math.hypot(f["at"][0] - x, f["at"][1] - y) > 5 for f in self.flags):
+                    self.flags.append({"at": (x, y), "near": at, "name": name, "high": f"{high:,.0f} m" if metric else f"{high * 3.28084:,.0f} ft"})
+                    break
+
     def carve(self, i, j, nx, ny, cell, edge, fine, inset=0.0):
-        """Part of the map: (terrain with a slot for the route, [route pieces]). edge: the outline to keep, as a flat shape.
+        """Part of the map: (terrain with slots, [(name, slot, piece)]). edge: the outline to keep, as a flat shape.
         Slots have a flat bottom, so route pieces print standing on the bed and drop straight in."""
         ground, land = self.ground(i, j, nx, ny, cell)
         top, at = self.rise(ground), (cell, i * cell, j * cell)
-        route = (self.path(fine) ^ edge.offset(-max(GAP / 2, inset), m3.JoinType.Miter)).decompose()
-        route = [p for p in route if p.area() > 8]
+        gap, keep = self.gap, edge.offset(-max(self.gap / 2, inset), m3.JoinType.Miter)
+        route = [(n, c, p) for n, c, g in self.groups(fine) for p in (g ^ keep).decompose() if p.area() > 8]
+        pieces, slots = [], []
 
         def cells(shape):
             im = Image.new("1", (nx, ny))
@@ -462,23 +562,47 @@ class Scene:
                     d.polygon([tuple(x) for x in q.tolist()], fill=1 if area(q.tolist()) > 0 else 0)
             return np.asarray(im).astype(bool)
 
-        banks = [cells(p.offset(1.4, m3.JoinType.Round)) for p in route]       # land on both sides, also where the route crosses water
+        if self.rivers:                                                        # grooves, so they need no color of their own
+            local = [q / cell - (i, j) for q in self.rivers]
+            local = [q for q in local if (q.max(0) > -20).all() and (q.min(0) < (nx + 20, ny + 20)).all()]
+            if local:
+                wet = corners(draw_lines((ny, nx), local, max(.9 / cell, 2)))
+                top[wet] = np.maximum(top[wet] - .7, self.base + .6)
+        banks = [cells(p.offset(1.4, m3.JoinType.Round)) for _, _, p in route]  # land on both sides, also where the route crosses water
         for b in banks:
             land = land | b
+        road = m3.CrossSection.batch_boolean([p for _, _, p in route], m3.OpType.Add).offset(gap + .9, m3.JoinType.Round) if route else m3.CrossSection()
+        for shape, high in self.lakes:                                         # flat blue pieces, level with the shore
+            for p in ((shape ^ keep) - road).offset(-.3, m3.JoinType.Round).offset(.3, m3.JoinType.Round).decompose():
+                if p.area() < 14:
+                    continue
+                inside, level = cells(p.offset(.5, m3.JoinType.Round)), float(self.rise(np.float64(high)))
+                top[corners(inside)] = level
+                land = land | inside
+                low = max(self.base, level - 1.6)
+                slots.append(m3.Manifold.extrude(p.offset(gap, m3.JoinType.Round), 1000).translate((0, 0, low)))
+                pieces.append(("Lake", 9, m3.Manifold.extrude(p, level - low).translate((0, 0, low))))
+        for f in self.flags:
+            foot = m3.CrossSection.square((2 + 2 * gap, 1.6 + 2 * gap), True).translate(f["at"])
+            if (foot ^ keep).area() > foot.area() * .99:
+                c, q = (min(max(round((f["at"][k] - at[k + 1]) / cell), 0), n) for k, n in ((0, nx), (1, ny)))
+                f["low"] = max(self.base, float(top[q, c]) - 7)
+                f["deep"] = float(top[q, c]) - f["low"]
+                slots.append(m3.Manifold.extrude(foot, 1000).translate((0, 0, f["low"])))
         body = solid(untangle(land), self.base, top, *at)
         if body is None:
             return None, []
-        body, pieces, slots = as_solid(body) ^ m3.Manifold.extrude(edge, 1000), [], []
+        body = as_solid(body) ^ m3.Manifold.extrude(edge, 1000)
         bumps = m3.CrossSection.batch_boolean([m3.CrossSection.circle(self.bulge, 32).translate(tuple(p)) for p in self.spots], m3.OpType.Add) if self.spots else None
-        for p, bank in zip(route, banks):
+        for (name, slot, p), bank in zip(route, banks):
             under = top[corners(cells(p))]
             low = max(self.base, math.floor((under.min() - 2) * 5) / 5) if len(under) else self.base
             post = m3.Manifold.extrude(p, 1000).translate((0, 0, low))
             strip = as_solid(solid(untangle(bank), 0, top + RAISE, *at)) ^ post
             if bumps:
                 strip = strip + (as_solid(solid(untangle(bank), 0, top + RAISE + .8, *at)) ^ m3.Manifold.extrude(p ^ bumps, 1000).translate((0, 0, low)))
-            slots.append(m3.Manifold.extrude(p.offset(GAP, m3.JoinType.Round), 1000).translate((0, 0, low)))
-            pieces.append(strip)
+            slots.append(m3.Manifold.extrude(p.offset(gap, m3.JoinType.Round), 1000).translate((0, 0, low)))
+            pieces.append((name, slot, strip))
         if slots:
             body = body - m3.Manifold.batch_boolean(slots, m3.OpType.Add)
         return body, pieces
@@ -498,6 +622,20 @@ class Scene:
         return out
 
 
+def wound(q):
+    """The outline of a shape, counterclockwise."""
+    return q if area(q) > 0 else q[::-1]
+
+
+def tidy_shape(flat, close=.6):
+    """Closes slivers and fills holes too small to print."""
+    if close:
+        flat = flat.offset(close, m3.JoinType.Round).offset(-close, m3.JoinType.Round).simplify(.03)
+    rings = [np.asarray(q).tolist() for q in flat.to_polygons()]
+    rings = [q for q in rings if area(q) > 0 or area(q) < -5]
+    return m3.CrossSection(rings) if rings else flat
+
+
 SLOTS = {"Base": 1, "Land": 2, "Route": 3, "Photo spots": 4, "Lettering": 4}
 
 
@@ -513,16 +651,23 @@ def shift(mesh, x, y):
 
 
 # A piece is something printed on its own: {"name", "parts": [(name, slot, mesh)], "at": where it belongs in the finished map, "label"}
-# In a glued print, slots 1 to 4 are the terrain's and 5 to 7 belong to the pieces glued into it, which print separately ("glue")
-def strips(solids, name, at, z=0):
+# In a glued print, slots 1 to 4 are the terrain's. The pieces glued into it print separately ("glue"): route 5, plaque 6,
+# lettering 7 and steep climbs 8 in one file, lakes (9) in another, and a color for each day (10 to 13) in a third.
+def strips(solids, where, at):
     """Route pieces, standing on the bed. "lift" is how high each sits in the finished map."""
-    out = []
-    for k, s in enumerate(solids):
+    out, count = [], {}
+    for name, slot, s in solids:
         got = as_mesh(s.simplify(.02), 4)
         if got:
             low = got[0].min(0)
-            out.append({"name": name if len(solids) == 1 else f"{name}, part {k + 1}", "glue": True, "at": (at[0] + low[0], at[1] + low[1]), "lift": float(low[2]),
-                        "parts": [("Route", 5, (got[0] - low, got[1]))]})
+            count[name] = count.get(name, 0) + 1
+            out.append({"name": name + where, "glue": True, "at": (at[0] + low[0], at[1] + low[1]), "lift": float(low[2]), "parts": [(name, slot, (got[0] - low, got[1]))]})
+    seen = {}
+    for p in out:
+        n = p["parts"][0][0]
+        if count[n] > 1:
+            seen[n] = seen.get(n, 0) + 1
+            p["name"] += f", part {seen[n]}"
     return out
 
 
@@ -531,7 +676,83 @@ def nameplate(title, detail, w, at, lift, fine):
     return {"name": "Title plaque", "glue": True, "at": at, "lift": lift, "parts": [p for p in parts if p[2] is not None]}
 
 
-def glued(scene, title, detail, fine):
+def flags(scene, at, fine):
+    """Pass flags. They print lying flat, then stand in holes beside the route."""
+    out, cell = [], .2 if fine else .3
+    for f in scene.flags:
+        if "low" not in f:
+            continue
+        lines = [lettering(t, cap, 40, cell, 800) for t, cap in ((f["name"], 3.6), (f["high"], 3.2))]
+        lines = [q for q in lines if q]
+        w = max(12.0, max(q[0].shape[1] for q in lines) * cell + 2.5)
+        h, pole = 11.4, f["deep"] + 11
+        grid = np.zeros((round(h / cell), round(w / cell)), bool)
+        for (m, foot, _), y in zip(lines, (6.3, 1.7)):
+            x0, y0 = round(1.4 / cell), round(y / cell) - foot
+            a, b = max(0, y0), min(grid.shape[0], y0 + m.shape[0])
+            grid[a:b, x0:x0 + m.shape[1]] |= m[a - y0:b - y0, :grid.shape[1] - x0]
+        stick = m3.Manifold.cube((2, pole + h, 1.6)).translate((-1, 0, 0)) + m3.Manifold.cube((w, h, 1.6)).translate((0, pole, 0))
+        parts = [("Flags", 6, as_mesh(stick)), ("Lettering", 7, solid(untangle(grid), 1.6, 2.2, cell, 0, pole))]
+        out.append({"name": f"Flag, {f['name']}", "glue": True, "stand": True, "at": (at[0] + f["at"][0], at[1] + f["at"][1] + .8), "lift": f["low"], "parts": [p for p in parts if p[2] is not None]})
+    return out
+
+
+def qr_tag(address, at):
+    """A square tag that opens an address when a phone's camera sees it."""
+    import segno
+    m = np.array([[c for c in row] for row in segno.make(address, error="m", micro=False).matrix], bool)[::-1]
+    step = max(.8, 28 / len(m))
+    dark = m3.CrossSection([[(x * step, y * step), ((x + 1) * step, y * step), ((x + 1) * step, (y + 1) * step), (x * step, (y + 1) * step)] for y, x in np.argwhere(m).tolist()])
+    dark = dark.offset(-.03, m3.JoinType.Miter)                                # so squares that only touch at a corner stay apart
+    side = len(m) * step + 8 * step                                            # four empty squares all round, as readers expect
+    return {"name": "QR code", "glue": True, "at": at, "parts": [("Lettering", 7, plate(side, side, 0, 2, 2.0)), ("QR code", 6, as_mesh(m3.Manifold.extrude(dark, .6).translate((4 * step, 4 * step, 2)), 0))]}
+
+
+def mounts(kind, w, h, magnet, tile=None):
+    """Holes in the underside for magnets or for hanging on screws, as solids to cut away. Seen from above, from the front left."""
+    out = []
+    if kind == "magnets":
+        d, deep = magnet
+        spots = [(w / 2 + tile * .29 * math.cos(math.radians(a)), h / 2 + tile * .29 * math.sin(math.radians(a))) for a in (90, 210, 330)] if tile else \
+            [(x, y) for x in ((14, w - 14) if w < 170 else (14, w / 2, w - 14)) for y in ((14, h - 14) if h < 170 else (14, h / 2, h - 14))]
+        out = [m3.Manifold.cylinder(deep + .4, d / 2 + .1, quality=48).translate((x, y, -.2)) for x, y in spots]
+    elif kind == "wall":
+        spots = [(w / 2, h / 2 + tile * .16)] if tile else [(w / 2, h * .8)] if w < 120 else [(w * .25, h * .8), (w * .75, h * .8)]
+        for x, y in spots:                                                     # a screw head goes in the round end, then the map slides down onto it
+            slot = m3.CrossSection.hull_points([(x + 2.3 * math.cos(math.radians(a)), y + q + 2.3 * math.sin(math.radians(a))) for a in range(0, 360, 15) for q in (0, 9)])
+            head = m3.CrossSection.hull_points([(x + 4.6 * math.cos(math.radians(a)), y + q + 4.6 * math.sin(math.radians(a))) for a in range(0, 360, 15) for q in (0, 9)])
+            out += [m3.Manifold.extrude(slot + m3.CrossSection.circle(4.6, 48).translate((x, y)), 2.2).translate((0, 0, -.2)), m3.Manifold.extrude(head, 2.8).translate((0, 0, 1.99))]
+    return out
+
+
+def fit_test(magnet, fine=True):
+    """A quick print for finding the gap that suits a printer: one strip, five slots, a pair of tile corners with a key, and magnet holes."""
+    gaps, wave = (.1, .15, .2, .25, .3), [(1.4 * math.sin(k / 16 * 2 * math.pi), k * 1.25) for k in range(17)]
+    step = [m3.CrossSection.batch_hull([m3.CrossSection.circle(1, 32).translate(a), m3.CrossSection.circle(1, 32).translate(b)]) for a, b in zip(wave, wave[1:])]
+    strip = m3.CrossSection.batch_boolean(step + [m3.CrossSection.circle(1.9, 48).translate(wave[8])], m3.OpType.Add)
+    slots = [m3.Manifold.extrude(strip.offset(g, m3.JoinType.Round), 9).translate((7 + 11 * k, 12.5, 1.4)) for k, g in enumerate(gaps)]
+    block = m3.Manifold.cube((58, 36, 4.8)) - m3.Manifold.batch_boolean(slots, m3.OpType.Add)
+    marks = np.zeros((round(12 / .2), round(58 / .2)), bool)
+    for k, g in enumerate(gaps):
+        m, foot, _ = lettering(f"{g:.2f}".rstrip("0"), 3.8, 10, .2, 800)
+        x, y = round((7 + 11 * k) / .2) - m.shape[1] // 2, round(3 / .2) - foot
+        a = max(0, y)
+        marks[a:y + m.shape[0], x:x + m.shape[1]] |= m[a - y:]
+    out = [{"name": "Slots", "at": (0, 0), "parts": [("Test pieces", 1, as_mesh(block)), ("Lettering", 1, solid(untangle(marks), 4.8, 5.4, .2))]},
+           {"name": "Strip", "at": (62, 12), "parts": [("Test pieces", 1, as_mesh(m3.Manifold.extrude(strip, 4.4).translate((2, 1, 0))))]}]
+    for k in (0, 1):
+        half = m3.Manifold.cube((14, 19, 4.2)) - m3.Manifold.extrude(m3.CrossSection([KEY]).offset(.12, m3.JoinType.Miter).rotate(90).translate((14 if k == 0 else 0, 9.5)), 3.3).translate((0, 0, -.2))
+        out.append({"name": f"Tile corner {k + 1}", "at": (72 + 18 * k, 0), "parts": [("Test pieces", 1, as_mesh(half))]})
+    out.append({"name": "Key", "at": (72, 23), "parts": [("Test pieces", 1, as_mesh(m3.Manifold.extrude(m3.CrossSection([KEY]).offset(-.05, m3.JoinType.Miter), 2.8).translate((5, 8, 0))))]})
+    d, deep = magnet
+    bar = m3.Manifold.cube((3 * (d + 5) + 3, d + 7, deep + 1.2))
+    for k, more in enumerate((.1, .2, .3)):
+        bar = bar - m3.Manifold.cylinder(deep + 1, (d + more) / 2, quality=48).translate((4 + d / 2 + k * (d + 5), d / 2 + 3.5, 1.2))
+    out.append({"name": "Magnet holes", "at": (84, 23), "parts": [("Test pieces", 1, as_mesh(bar))]})
+    return out
+
+
+def glued(scene, title, detail, fine, mount=None, magnet=(6, 3)):
     """The whole map as one framed print, with the route and title as pieces to glue in."""
     big = max(scene.W, scene.D)
     cell = max(.3, big / 700) if fine else big / 260
@@ -539,24 +760,27 @@ def glued(scene, title, detail, fine):
     named, m = bool(title or detail), FRAME
     y = m + (STRIP if named else 0)
     edge = m3.CrossSection.square((nx * cell, ny * cell))
-    body, route = scene.carve(0, 0, nx, ny, cell, edge, fine, 1.4)      # the route stops short of the edge, to keep it whole
+    scene.plant([edge.offset(-1.4, m3.JoinType.Miter)], scene.wants and scene.wants[0][3])
+    body, route = scene.carve(0, 0, nx, ny, cell, edge, fine, 1.4)             # the route stops short of the edge, to keep it whole
     w, h = scene.W + 2 * m, scene.D + m + y
-    base, pieces = plate(w, h, 0, scene.base), []
+    base, pieces, holes = plate(w, h, 0, scene.base), [], mounts(mount, w, h, magnet)
     if named:
         deep = min(.8, scene.base / 3)
-        pocket = as_solid(plate(w - 8, PLAQUE + 2 * GAP, 0, 5, 2.0)).translate((4, 2.2, scene.base - deep))
-        base = as_mesh(as_solid(base) - pocket)
-        pieces.append(nameplate(title, detail, w - 8 - 2 * GAP, (4 + GAP, 2.2 + GAP), scene.base - deep, fine))
+        holes.append(as_solid(plate(w - 8, PLAQUE + 2 * scene.gap, 0, 5, 2.0)).translate((4, 2.2, scene.base - deep)))
+        pieces.append(nameplate(title, detail, w - 8 - 2 * scene.gap, (4 + scene.gap, 2.2 + scene.gap), scene.base - deep, fine))
+    if holes:
+        base = as_mesh(as_solid(base) - m3.Manifold.batch_boolean(holes, m3.OpType.Add))
     parts = [("Base", 1, base)] + [(a, b, shift(c, m, y)) for a, b, c in scene.layers(body, fine)]
-    return [{"name": title or "Map", "parts": parts, "at": (0, 0)}] + strips(route, "Route", (m, y)) + pieces
+    return [{"name": title or "Map", "parts": parts, "at": (0, 0)}] + strips(route, "", (m, y)) + flags(scene, (m, y), fine) + pieces
 
 
-def one_piece(scene, title, detail, fine):
+def one_piece(scene, title, detail, fine, mount=None, magnet=(6, 3)):
     """The whole map as a single framed print."""
     cell = max(.3, max(scene.W, scene.D) / 700) if fine else max(scene.W, scene.D) / 260
     nx, ny = max(2, round(scene.W / cell)), max(2, round(scene.D / cell))
     strip, m = 17 if title or detail else 0, FRAME
-    parts = [("Base", plate(scene.W + 2 * m, scene.D + 2 * m + strip, 0, scene.base))]
+    base, holes = plate(scene.W + 2 * m, scene.D + 2 * m + strip, 0, scene.base), mounts(mount, scene.W + 2 * m, scene.D + 2 * m + strip, magnet)
+    parts = [("Base", as_mesh(as_solid(base) - m3.Manifold.batch_boolean(holes, m3.OpType.Add)) if holes else base)]
     parts += [(n, shift(trim(s) if fine else s, m, m + strip)) for n, s in scene.window(0, 0, nx, ny, cell, True).items()]
     parts.append(("Lettering", caption(title, detail, scene.W + 2 * m, 1.5, scene.base, .2 if fine else .3)))
     return [{"name": title or "Map", "parts": [(n, SLOTS[n], s) for n, s in parts if s is not None], "at": (0, 0)}]
@@ -660,9 +884,12 @@ def within(pts, x, y):
     return ok
 
 
-def tiled(scene, shape, tile, keys, title, detail, fine, bed, glue=False):
+def tiled(scene, shape, tile, keys, title, detail, fine, bed, glue=False, mount=None, magnet=(6, 3)):
     """The map cut into tiles that each print on their own and fit together without gaps."""
     spots, seams = layout(scene, shape, tile)
+    least = {"magnets": math.ceil(44 + 2.7 * magnet[0]), "wall": 80}.get(mount, 0)
+    if tile < least:
+        raise PrintError(f"Those tiles are too small for {'those magnets' if mount == 'magnets' else 'hanging on screws'}. Use tiles at least {least} mm wide.")
     if len(spots) > 60:
         raise PrintError(f"That would take {len(spots)} tiles. Make the map smaller or the tiles bigger, for 60 at most.")
     if len(spots) < 2:
@@ -679,6 +906,8 @@ def tiled(scene, shape, tile, keys, title, detail, fine, bed, glue=False):
         for a, b, x, y, turn in seams:
             for k in (a, b):
                 pocket[k].append(m3.CrossSection([KEY]).offset(.12, m3.JoinType.Miter).rotate(turn - 90).translate((x, y)))
+    if glue:
+        scene.plant([m3.CrossSection([p]).offset(-play - scene.gap, m3.JoinType.Miter) for p, _ in spots], scene.wants and scene.wants[0][3])
     pieces, inserts = [], []
     for n, (pts, mid) in enumerate(spots):
         lo, hi = np.min(pts, 0), np.max(pts, 0)
@@ -689,13 +918,14 @@ def tiled(scene, shape, tile, keys, title, detail, fine, bed, glue=False):
         if fine:
             holes = [m3.Manifold.extrude(p, 3.3).translate((0, 0, -.2)) for p in pocket[n]]
             holes.append(m3.Manifold.extrude(digits(n + 1).translate(tuple(mid)), .8).translate((0, 0, -.2)))
+            holes += [q.translate((*mid, 0)) for q in mounts(mount, 0, 0, magnet, min(tile, *(hi - lo)))]
             base = base - m3.Manifold.batch_boolean(holes, m3.OpType.Add)
         cutter = m3.Manifold.extrude(shape2, 1000)
         parts = [("Base", 1, as_mesh(base))]
         if glue:
             body, route = scene.carve(i, j, *size, cell, shape2, fine)
             parts += scene.layers(body, fine) if body else []
-            inserts += strips(route, f"Route for tile {n + 1}", (0, 0))
+            inserts += strips(route, f" for tile {n + 1}", (0, 0))
         for name, s in ({} if glue else scene.window(i, j, *size, cell)).items():
             if s is not None:
                 cut = as_solid(s) ^ cutter
@@ -705,7 +935,7 @@ def tiled(scene, shape, tile, keys, title, detail, fine, bed, glue=False):
         pieces.append({"name": f"Tile {n + 1}", "grow": 0 if fine else .8, "label": str(n + 1), "at": (float(lo[0]), float(lo[1])),
                        "parts": [(a, b, shift(c, -lo[0], -lo[1])) for a, b, c in parts]})
     front = min(p["at"][1] for p in pieces) - 28
-    pieces += inserts
+    pieces += inserts + flags(scene, (0, 0), fine)
     if glue and (title or detail):
         w = min(bed[0] - 20, 180, max(90, scene.W))
         pieces.append(nameplate(title, detail, w, ((scene.W - w) / 2, front), 0, fine))
@@ -830,6 +1060,8 @@ def as_preview(pieces, info):
         if piece.get("label"):
             head["labels"].append([piece["label"], *((a + b) / 2 + (x, y, 0))[:2].round(1).tolist(), round(float(b[2]), 1)])
         for name, slot, (v, f) in piece["parts"]:
+            if piece.get("stand"):                                             # printed lying down, shown upright
+                v = np.stack([v[:, 0], -v[:, 2], v[:, 1]], 1)
             body += [(v + (x, y, z)).astype("<f4").tobytes(), f.astype("<u4").tobytes()]
             head["parts"].append({"name": name, "slot": slot, "corners": len(v), "triangles": len(f)})
     lo, hi = np.min(lo, 0), np.max(hi, 0)
@@ -898,6 +1130,8 @@ def as_3mf(plates, name, bed, printer=None, colors=None, layer=None):
             c["enable_prime_tower"] = "1" if all(towers) else "0"
             if all(towers):
                 c["wipe_tower_x"], c["wipe_tower_y"] = ([f"{corner[i] + t[i]:.1f}" for t in towers] for i in (0, 1))
+            else:                                                              # the slicer expects a spot for each plate even when there's no tower
+                c["wipe_tower_x"], c["wipe_tower_y"] = ((list(c.get(k) or ["15"]) * n)[:n] if isinstance(c.get(k), list) else ["15"] * n for k in ("wipe_tower_x", "wipe_tower_y"))
             c["filament_colour"] = [x.upper() for x in colors[:4]] + list(c["filament_colour"][4:]) if colors else c["filament_colour"]
             if layer:
                 c["layer_height"] = layer

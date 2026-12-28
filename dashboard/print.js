@@ -2,8 +2,8 @@
 import * as THREE from "/three/three.module.js";
 
 let box = null, scene, camera, renderer, model, tools, subject, latest = 0, wait, turn = { a: -.5, b: .85, far: 330 }, setup = {};
-// Filaments by slot for each kind of print. Slots 5 to 7 are the glued-in pieces, which have a file of their own.
-const glue = { 5: "#e2622a", 6: "#2b2b2b", 7: "#f1eee6" }, sets = {
+// Filaments by slot for each kind of print. 5 to 8 are the route and title pieces, 9 the lakes and 10 to 13 the days. Each group has a file of its own.
+const glue = { 5: "#e2622a", 6: "#2b2b2b", 7: "#f1eee6", 8: "#b3202a", 9: "#3f86c4", 10: "#e2622a", 11: "#f2b632", 12: "#8a3ffc", 13: "#d6336c" }, sets = {
   plain: { 1: "#2f5f8a", 2: "#84a35c", 3: "#e2622a", 4: "#ffffff" },
   land: { 1: "#5f8f4a", 2: "#c8a877", 3: "#7a5743", 4: "#f1eee6", ...glue },
   sea: { 1: "#2f5f8a", 2: "#5f8f4a", 3: "#c8a877", 4: "#f1eee6", ...glue } };
@@ -58,10 +58,28 @@ export function open(what, helpers) {
       size("hill", "Tallest hill", 1, 150, null), size("base", "Plate under the land", 1.2, 20, null),
       el("p", { className: "small", id: "auto" })),
     group("plaque", size("pwidth", "Width", 60, 600, 180), size("height", "Height", 35, 400, null), size("thick", "Thickness", 3, 60, 11))));
+  const tick = (name, text, checked) => el("label", { className: "pick" }, el("input", { type: "checkbox", name, checked }), text);
   form.append(el("fieldset", { className: "map" }, el("legend", { textContent: "Color" }),
     pick("color", "glue", "Four-color terrain, with the route and title as pieces to glue in", true),
     pick("color", "plain", "One-color terrain, with the route and title printed in", false),
     setup.project ? el("label", { className: "pick", id: "smooth" }, el("input", { type: "checkbox", name: "smooth", checked: true }), "Fine 0.12 mm layers: smoother hills, slower print") : ""));
+  const dates = subject.kind === "country" ? new Set(subject.rides.map(x => (x.local || "").slice(0, 10))).size : 1;
+  form.append(el("fieldset", { className: "map glued" }, el("legend", { textContent: "Route pieces" }),
+    pick("route", "one", "One color", true),
+    dates > 1 && dates <= 40 ? pick("route", "days", "A color for each day", false) : "",
+    pick("route", "steep", "Steep climbs in their own color", false),
+    group("steep", el("label", { className: "mm" }, el("span", { textContent: "Steep means at least" }), el("span", {}, el("input", { type: "number", name: "limit", min: 3, max: 20, step: "any", inputMode: "decimal", value: 6 }), " %")))));
+  form.append(el("fieldset", { className: "map glued" }, el("legend", { textContent: "Extras" }),
+    tick("water", "Lakes and rivers", true), tick("flags", subject.kind === "ride" ? "Flags on the passes and the high point" : "Flags on the passes you rode over", true), tick("qr", "QR code tag", false),
+    group("qr", el("label", {}, el("span", { className: "name", textContent: "Address it opens" }), el("input", { type: "url", name: "address", maxLength: 190, placeholder: "https://", value: "" })),
+      el("p", { className: "small", id: "qr-note" }))));
+  form.append(el("fieldset", { className: "map" }, el("legend", { textContent: "Mounting" }),
+    pick("mount", "none", "None", true), pick("mount", "magnets", "Holes for magnets underneath", false), pick("mount", "wall", "Slots for hanging on screws", false),
+    group("magnets", size("magnet", "Magnet diameter", 2, 15, saved("magnet", 6)), size("deep", "Magnet thickness", .5, 6, saved("deep", 3)))));
+  form.append(el("fieldset", { className: "map glued" }, el("legend", { textContent: "Fit" }),
+    size("gap", "Space around glued-in pieces", .05, .6, saved("gap", .2)),
+    el("p", { className: "small", textContent: "Not sure what your printer needs? Print the fit test first. It has one strip and five slots, each marked with its space. Enter the one that fits snugly." }),
+    el("button", { className: "second", type: "button", textContent: "Download the fit test", onclick: () => save("3mf", "test") })));
   if (setup.bed && !setup.project) form.append(el("fieldset", {}, el("legend", { textContent: "Your printer bed" }),
     size("bedx", "Width", 100, 1000, saved("bedx", setup.bed[0])), size("bedy", "Depth", 100, 1000, saved("bedy", setup.bed[1]))));
   if (subject.kind === "country" || r.photos.length) form.append(el("label", { className: "pick" }, el("input", { type: "checkbox", name: "photos", checked: subject.kind === "ride" }), "Mark where you took photos"));
@@ -69,9 +87,17 @@ export function open(what, helpers) {
   form.append(el("div", { className: "get" },
     el("button", { className: "main-button", type: "submit", textContent: "Download 3MF, for color printing" }),
     el("button", { className: "second", type: "button", textContent: "Download STL, one color", onclick: () => save("stl") }),
-    el("p", { className: "small", role: "status", id: "note" })));
+    el("p", { className: "small", role: "status", id: "note" }), el("p", { className: "small", id: "credit", hidden: true })));
   form.addEventListener("submit", e => { e.preventDefault(); save("3mf"); });
   form.noValidate = true;
+  const place = subject.kind === "country" ? subject.country : tools.country, hint = form.querySelector("#qr-note");
+  hint.textContent = "Share " + (place ? tools.the(place) : "a country") + " first to have its public page filled in here, or type any address.";
+  if (place) fetch("/api/share?country=" + encodeURIComponent(place)).then(x => x.ok ? x.json() : {}).then(x => {
+    if (!x.public || !x.live || !x.id || form.elements.address.value) return;
+    form.elements.address.value = (setup.site || location.origin) + "/share/" + x.id;
+    hint.textContent = "This is your public page for " + tools.the(place) + ".";
+    if (form.elements.qr.checked && box) preview();
+  }).catch(() => {});
   form.addEventListener("input", e => {
     const f = form.elements, n = e.target.name;
     if (e.target.type === "color") return;
@@ -79,7 +105,7 @@ export function open(what, helpers) {
       if (f.long.value === "180" && f.layout.value !== "one") f.long.value = 400;
       else if (f.long.value === "400" && f.layout.value === "one") f.long.value = 180;
     }
-    if (n === "bedx" || n === "bedy") try { localStorage.setItem(n, e.target.value); } catch {}
+    if (/^(bedx|bedy|magnet|deep|gap)$/.test(n)) try { localStorage.setItem(n, e.target.value); } catch {}
     show();
     clearTimeout(wait); wait = setTimeout(preview, /text|number/.test(e.target.type) ? 700 : 250);
   });
@@ -110,7 +136,11 @@ function show() {
   f.querySelector(".plaque").hidden = !flat;
   f.querySelector(".tiles").hidden = !tiles;
   f.querySelector(".tiles .mm span").textContent = f.elements.layout.value === "square" ? "Tile width, at most" : "Tile width, flat to flat";
-  const s = f.querySelector("#smooth"); if (s) s.hidden = f.elements.color.value !== "glue";
+  const e = f.elements, glued = e.color.value === "glue", s = f.querySelector("#smooth"); if (s) s.hidden = !glued;
+  for (const x of f.querySelectorAll(".glued")) x.hidden = flat || !glued;
+  f.querySelector(".steep").hidden = e.route.value !== "steep";
+  f.querySelector("div.qr").hidden = !e.qr.checked;
+  f.querySelector(".magnets").hidden = e.mount.value !== "magnets";
   f.elements.long.disabled = !!(f.elements.width.value || f.elements.depth.value);
 }
 
@@ -119,11 +149,12 @@ function choices(form_) {
   return { kind: subject.kind, id: subject.ride && subject.ride.id, country: subject.country, show: subject.show, style: v.style, area: v.area,
     title: v.title, detail: v.detail, photos: !!v.photos, form: form_, layout: v.layout, tile: v.tile, keys: !!v.keys, long: v.long,
     width: flat ? v.pwidth : v.width, depth: v.depth, hill: v.hill, base: v.base, height: v.height, thick: v.thick, bedx: v.bedx, bedy: v.bedy,
-    color: v.color, smooth: !!v.smooth, colors: [1, 2, 3, 4, 5, 6, 7].map(k => tints[k] || "#ffffff") };
+    color: v.color, smooth: !!v.smooth, route: v.route, limit: v.limit, water: !!v.water, flags: !!v.flags, qr: !!v.qr && (form_ !== "preview" || /^https?:\/\/\S{3,}$/.test(v.address)), address: v.address, metric: tools.metric,
+    mount: v.mount, magnet: v.magnet, deep: v.deep, gap: v.gap, colors: Array.from({ length: 13 }, (_, k) => tints[k + 1] || "#ffffff") };
 }
 
-async function ask(form_) {
-  const r = await fetch("/api/print", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(choices(form_)) });
+async function ask(form_, kind) {
+  const r = await fetch("/api/print", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...choices(form_), ...(kind && { kind }) }) });
   if (r.status === 401) { location.reload(); throw new Error("signed out"); }
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "That didn't work. Try again.");
   return r;
@@ -132,9 +163,12 @@ async function ask(form_) {
 async function preview() {
   const mine = ++latest, state = box.querySelector("#state");
   state.textContent = model ? "" : "Shaping the hills";
+  if (model) setTimeout(() => { if (mine === latest && box && busy) state.textContent = "Updating the preview"; }, 1500);
+  let busy = true;
   let data;
   try { data = await (await ask("preview")).arrayBuffer(); }
-  catch (e) { if (mine === latest && box) { clear(); draw(); state.textContent = e.message; } return; }
+  catch (e) { busy = false; if (mine === latest && box) { clear(); draw(); state.textContent = e.message; } return; }
+  busy = false;
   if (mine !== latest || !box) return;
   state.textContent = "";
   const n = new DataView(data).getUint32(0, true), head = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, n)));
@@ -155,7 +189,7 @@ async function preview() {
   const [left, front] = head.from;
   for (const m of model.children) m.position.set(-left - w / 2, -front - h / 2, 0);
   if (!stands) model.rotation.x = -Math.PI / 2;
-  model.userData = { key: stands + "", span: Math.hypot(w, h + (head.tiles ? 70 : 0)) };
+  model.userData = { key: stands + "", span: Math.hypot(w, h + (head.tiles ? 70 : 0) + (head.parts.some(p => p.name === "QR code") ? 80 : 0)) };
   if (before !== model.userData.key) turn = stands ? { a: -.35, b: .18, far: 0 } : { a: -.45, b: .8, far: 0 };
   for (const [text, x, y, z_] of head.labels) model.add(tag(text, x - left - w / 2, y - front - h / 2, z_ + 4, head));
   scene.add(model);
@@ -166,6 +200,9 @@ async function preview() {
   else if (head.glue && head.plates) text += ` Prints on ${head.plates} ${head.plates === 1 ? "plate" : "plates"}.`;
   if (head.stretch) text += head.stretch > 1.15 ? ` Hills are ${head.stretch} times taller than life, so you can feel them.` : " Hills are close to true height.";
   if (head.rides && choices().area === "rides") text += ` Shows ${tools.num(head.rides)} of your rides.`;
+  const want = choices();
+  if (want.route === "steep" && head.steep === 0) text += ` No climb here is ${want.limit || 6}% or more for long enough to show. Try a lower number.`;
+  if (head.missing) text += " The lakes, rivers and passes couldn't be loaded, so they aren't shown.";
   if (w / Math.max(1, choices().title.length) < 4) text += " A shorter title would print bigger and clearer.";
   const f = box.querySelector("form").elements;
   f.width.placeholder = mm(w); f.depth.placeholder = mm(h); f.height.placeholder = mm(h);
@@ -173,6 +210,8 @@ async function preview() {
   box.querySelector("#auto").textContent = f.width.value && f.depth.value ? "The map shows extra land where your sizes are wider than the route."
     : head.tiles && f.layout.value === "hex" ? "Hexagons reach a little past the map's edge. Leave a box empty to have it worked out for you." : "Leave a box empty to have it worked out for you.";
   box.querySelector("#view p").textContent = text;
+  box.querySelector("#credit").replaceChildren("Heights: ", ...(head.source === "Mapterhorn" ? [tools.el("a", { href: "https://mapterhorn.com/attribution", target: "_blank", rel: "noopener", textContent: "© Mapterhorn" })] : [head.source || ""]), head.source ? ". Water and passes: " : "", ...(head.source ? [tools.el("a", { href: "https://www.openstreetmap.org/copyright", target: "_blank", rel: "noopener", textContent: "© OpenStreetMap contributors" }), "."] : []));
+  box.querySelector("#credit").hidden = !head.source;
   note(head.problem || (head.tower === false ? "This fills the bed, so there's no room for a prime tower. It's turned off in the file." : ""));
   draw();
 }
@@ -198,20 +237,22 @@ function slots(parts, glued) {
   for (const p of parts) if (!(by.get(p.slot) || []).includes(p.name)) by.set(p.slot, [...(by.get(p.slot) || []), p.name]);
   const row = ([slot, names]) => el("label", { className: "slot" },
     el("input", { type: "color", value: tints[slot], oninput: e => { tints[slot] = e.target.value; try { localStorage.setItem("tint-sets", JSON.stringify(sets)); } catch {} for (const m of model ? model.children : []) if (m.userData.slot === slot) m.material.color.set(tints[slot]); draw(); } }),
-    names.join(", ").replace(/, ([A-Z])/g, (_, c) => ", " + c.toLowerCase()), el("span", { className: "quiet", textContent: "Slot " + (slot > 4 ? slot - 4 : slot) }));
-  const all = [...by].sort((a, b) => a[0] - b[0]), extra = all.filter(x => x[0] > 4);
+    slot > 9 ? names[0] : names.join(", ").replace(/, ([A-Z])(?=[a-z])/g, (_, c) => ", " + c.toLowerCase()), el("span", { className: "quiet", textContent: "Slot " + (slot > 9 ? slot - 9 : slot > 8 ? 1 : slot > 4 ? slot - 4 : slot) }));
+  // Days share four colors, so their names are too many to list
+  for (const [slot, names] of by) if (slot > 9) by.set(slot, [names.length > 3 ? names.map(x => x.split(",")[0].replace("Day ", "")).join(", ").replace(/^/, "Days ") : names.join("; ")]);
+  const all = [...by].sort((a, b) => a[0] - b[0]), part = (low, high, title) => { const some = all.filter(x => x[0] >= low && x[0] <= high); return some.length ? [el("span", { className: "name also", textContent: title }), ...some.map(row)] : []; };
   f.replaceChildren(el("legend", { textContent: glued ? "Filament for the terrain" : "Filament" }), ...all.filter(x => x[0] <= 4).map(row),
-    ...(extra.length ? [el("span", { className: "name also", textContent: "Filament for the pieces to glue in" }), ...extra.map(row)] : []));
+    ...part(10, 13, "Filament for the days"), ...part(5, 8, glued && by.has(10) ? "Filament for the title" + ([...by.values()].flat().includes("Flags") ? " and flags" : "") : "Filament for the route and title"), ...part(9, 9, "Filament for the lakes"));
 }
 
-async function save(form_) {
+async function save(form_, kind) {
   const buttons = box.querySelectorAll(".get button"), split = choices().color === "glue" && choices().style !== "profile", tiles = choices().layout !== "one" && choices().style !== "profile";
-  buttons.forEach(b => { b.disabled = true; }); note(tiles ? "Making every tile in full detail. This can take a few minutes." : "Making the full-detail file. This can take a minute.");
+  buttons.forEach(b => { b.disabled = true; }); note(kind ? "Making the fit test." : tiles ? "Making every tile in full detail. This can take a few minutes." : "Making the full-detail file. This can take a minute.");
   try {
-    const r = await ask(form_), name = decodeURIComponent((r.headers.get("Content-Disposition") || "").split("''")[1] || "ride." + form_);
+    const r = await ask(form_, kind), name = decodeURIComponent((r.headers.get("Content-Disposition") || "").split("''")[1] || "ride." + form_);
     const url = URL.createObjectURL(await r.blob()), a = tools.el("a", { href: url, download: name });
     document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
-    if (box) note(form_ === "stl" ? (name.endsWith(".zip") ? "Downloaded: a ZIP with one STL for each piece." : "Downloaded.") : split && name.endsWith(".zip") ? "Downloaded: a ZIP with the terrain in one 3MF" + (setup.project ? "" : " or more") + " and the pieces to glue in separately. Open them one at a time, since they use different filaments."
+    if (box) note(kind ? "Downloaded. Push the strip into each slot, and enter the space of the one that fits snugly." : form_ === "stl" ? (name.endsWith(".zip") ? "Downloaded: a ZIP with one STL for each piece." : "Downloaded.") : split && name.endsWith(".zip") ? "Downloaded: a ZIP with " + (setup.project ? "a 3MF" : "one or more 3MFs") + " for each set of filaments. Open them one at a time."
       : name.endsWith(".zip") ? "Downloaded: a ZIP with one 3MF for each plate. Colors are already set to their slot numbers."
       : "Downloaded. Open it in your slicer" + (setup.project ? " as a project" : "") + ": each color is already set to its slot number.");
   } catch (e) { if (box) note(e.message); }

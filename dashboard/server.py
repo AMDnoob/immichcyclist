@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
+import numpy as np
 import requests
-import friends, prints, shares
+import friends, landmarks, prints, shares
 
 IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").rstrip("/") + "/api"
 STATE = os.environ.get("STATE_DIR", "/state")
@@ -320,17 +321,86 @@ detailed = []            # the finer outlines, loaded for the first print
 
 
 def full_routes(rides):
-    """Routes for a print: every point for a few rides, Strava's shorter version for many."""
+    """Routes for a print: every point for a few rides, Strava's shorter version for many. [(ride id, points)]"""
     out = []
     for r in rides:
         p = (load_track(r["id"]) or {}).get("p") if len(rides) <= 60 else None
         p = p or decode(r.get("line") or "", 100000)
         if len(p) > 1:
-            out.append(p[::max(1, len(p) // 4000)] + [p[-1]])
+            out.append((r["id"], p[::max(1, len(p) // 4000)] + [p[-1]]))
     return out
 
 
+def close_to(lats, lons):
+    """Outlines of the countries on or near a map."""
+    w, e, s, n = min(lons) - 1, max(lons) + 1, min(lats) - 1, max(lats) + 1
+    return [rings for _, b, rings in detailed if b[0] < e and b[2] > w and b[1] < n and b[3] > s]
+
+
+def by_day(ids, rides):
+    """Which day each ride belongs to, for routes in a color for each day: [(name, [ride id])], oldest first"""
+    days = {}
+    for r in sorted((r for r in rides if r["id"] in ids), key=lambda r: r["start"]):
+        days.setdefault((r.get("local") or datetime.fromtimestamp(r["start"], timezone.utc).isoformat())[:10], []).append(r["id"])
+    if len(days) > 40:
+        raise prints.PrintError(f"These rides are from {len(days)} different days. A color for each day works for up to 40.")
+    if len(days) < 2:
+        raise prints.PrintError("These rides are all from one day, so there's nothing to tell apart by color.")
+    return [(f"Day {k + 1}, {datetime.fromisoformat(d):%b} {int(d[8:])}", v) for k, (d, v) in enumerate(days.items())]
+
+
+def climbs(ids, limit, scale):
+    """The stretches ridden uphill at limit % or more, long enough to print as their own piece. scale: mm per meter on the ground."""
+    out = []
+    for id in ids:
+        t = load_track(id) or {}
+        P, A = t.get("p") or [], t.get("a") or []
+        if len(P) < 3 or len(A) != len(P):
+            continue
+        D = [0.0]
+        for a, b in zip(P, P[1:]):
+            D.append(D[-1] + meters(a, b) + 1e-6)
+        A, step = smooth(A, D), max(50, 1 / scale)
+        reach, count = max(150, 2.5 / scale), int(D[-1] / step)
+        if count < 8:
+            continue
+        at = [k * step for k in range(count)]
+        lat, lon, high = (np.interp(at, D, v) for v in ([p[0] for p in P], [p[1] for p in P], A))
+        ahead, behind = np.minimum(np.array(at) + reach, D[-1]), np.maximum(np.array(at) - reach, 0)
+        steep = (np.interp(ahead, D, A) - np.interp(behind, D, A)) / (ahead - behind) * 100 >= limit
+        runs, k = [], 0
+        while k < count:                                                       # stretches, joined over gaps too short to see
+            if steep[k]:
+                e = k
+                while e + 1 < count and steep[e + 1]:
+                    e += 1
+                if runs and (k - runs[-1][1]) * step * scale < 5:
+                    runs[-1][1] = e
+                else:
+                    runs.append([k, e])
+                k = e
+            k += 1
+        out += [list(zip(lat[a:b + 1].tolist(), lon[a:b + 1].tolist())) for a, b in runs if (b - a) * step * scale >= 7]
+    return out
+
+
+down = {}                # terrain source -> when it last failed
+
+
 def make_print(token, want):
+    """The print from the best terrain source that answers. A map never mixes sources, since their heights differ a little."""
+    for k in range(len(prints.SOURCES)):
+        if time.time() - down.get(k, 0) < 600 and k + 1 < len(prints.SOURCES):
+            continue
+        try:
+            return build_print(token, want, k)
+        except prints.SourceDown:
+            down[k] = time.time()
+            print("terrain source", prints.SOURCES[k][1].split("/")[2], "isn't answering", flush=True)
+    raise prints.PrintError("The terrain couldn't be downloaded. Check the internet connection and try again.")
+
+
+def build_print(token, want, source):
     """Builds a print from the page's choices. Returns (file, content type, name)."""
     def number(name, low, high, default=None):
         v = want.get(name)
@@ -346,12 +416,14 @@ def make_print(token, want):
     most = 1500.0 if cut else 600.0
     width, depth = number("width", 40, most), number("depth", 40, most)
     long, hill, tile = number("long", 60, most, 400 if cut else 180), number("hill", 1, 150), number("tile", 40, 400, 100)
-    base = max(number("base", 1.2, 20, prints.BASE), 5 if keys else 1.6 if cut else 1.2)
+    mount, magnet = want.get("mount"), (number("magnet", 2, 15, 6), number("deep", .5, 6, 3))
+    mount = mount if mount in ("magnets", "wall") and want.get("style") != "profile" else None
+    glue = want.get("color") == "glue" and want.get("style") != "profile"      # four-color terrain, with the route and title made to glue in
+    base = max(number("base", 1.2, 20, prints.BASE), 5 if keys else 1.6 if cut else 1.2, {"magnets": magnet[1] + (1.8 if glue else 1), "wall": 6.2}.get(mount, 0))
     printer = prints.settings(os.path.join(STATE, "printer.3mf"))
     bed = printer[2] if printer else (number("bedx", 100, 1000, BED[0]), number("bedy", 100, 1000, BED[1]))
     colors = want.get("colors")
-    colors = colors if isinstance(colors, list) and len(colors) == 7 and all(re.fullmatch(r"#[0-9a-fA-F]{6}", str(c)) for c in colors) else None
-    glue = want.get("color") == "glue" and want.get("style") != "profile"      # four-color terrain, with the route and title made to glue in
+    colors = colors if isinstance(colors, list) and len(colors) == 13 and all(re.fullmatch(r"#[0-9a-fA-F]{6}", str(c)) for c in colors) else None
     layer = "0.12" if glue and want.get("smooth") else None
     if form not in ("preview", "3mf", "stl"):
         raise ValueError
@@ -359,6 +431,7 @@ def make_print(token, want):
     with lock:
         if not detailed:
             detailed.extend(shapes("countries-10m.json"))
+    days, steep, info, rides = glue and want.get("route") == "days", glue and want.get("route") == "steep", {}, []
     extra = (0, 0) if cut else (2 * prints.FRAME, 2 * prints.FRAME + ((prints.STRIP if glue else 17) if title or detail else 0))
     scene = None
     if kind == "ride":
@@ -369,15 +442,17 @@ def make_print(token, want):
         if want.get("style") == "profile":
             pieces, info = prints.profile([p[:2] for p in d["points"]], [p["d"] for p in spots if p["d"] is not None], title, detail, width or long, number("height", 35, 400), number("thick", 3, 60, 11), fine)
         else:
-            tracks = full_routes([d])
+            routes = full_routes([d])
+            tracks, days = [t for _, t in routes], False
             lats, lons = [p[0] for t in tracks for p in t] or [0], [p[1] for t in tracks for p in t] or [0]
-            near = [rings for _, b, rings in detailed if b[0] < max(lons) + 1 and b[2] > min(lons) - 1 and b[1] < max(lats) + 1 and b[3] > min(lats) - 1]
-            scene = prints.Scene(tracks, [(p["lat"], p["lon"]) for p in spots if p["lat"] is not None], long, width, depth, hill, base, None, near, extra=extra)
+            near = close_to(lats, lons)
+            scene = prints.Scene(tracks, [(p["lat"], p["lon"]) for p in spots if p["lat"] is not None], long, width, depth, hill, base, None, near, extra=extra, source=source)
     elif kind == "country":
         where = str(want["country"])
         ids = {r["id"] for r in ride_list(token) if r["photos"]} if want.get("show") == "photos" else None
         rides = [r for r in rides_sorted() if places.get(r["id"]) == where and not r.get("type", "").startswith("Virtual") and (ids is None or r["id"] in ids)]
-        tracks = full_routes(rides)
+        routes = full_routes(rides)
+        tracks = [t for _, t in routes]
         if not tracks:
             raise prints.PrintError("There are no routes to print here.")
         outline = near = None
@@ -398,23 +473,49 @@ def make_print(token, want):
                 if k >= 0 and p["when"] <= spans[k][1]:
                     spots.append((p["lat"], p["lon"]))
         lats, lons = [p[0] for t in tracks for p in t], [p[1] for t in tracks for p in t]
-        near = [rings for _, b, rings in detailed if b[0] < max(lons) + 1 and b[2] > min(lons) - 1 and b[1] < max(lats) + 1 and b[3] > min(lats) - 1]
-        scene = prints.Scene(tracks, spots, long, width, depth, hill, base, outline, near, extra=extra)
+        near = close_to(lats, lons)
+        scene = prints.Scene(tracks, spots, long, width, depth, hill, base, outline, near, extra=extra, source=source)
+        shown = {id(t) for t in tracks}
+        routes = [(k, t) for k, t in routes if id(t) in shown]
+    elif kind == "test":
+        pieces, info, glue = prints.fit_test(magnet), {"test": True}, False
+        title = "Fit test"
     else:
         raise ValueError
     if scene:
+        scene.gap = number("gap", .05, .6, prints.GAP)
+        if glue:
+            dress(scene, want, routes, rides, days, steep, info, form)
         if cut:
-            pieces, info = prints.tiled(scene, cut, tile, keys, title, detail, fine, bed, glue)
+            pieces, more = prints.tiled(scene, cut, tile, keys, title, detail, fine, bed, glue, mount, magnet)
+            info.update(more)
         else:
-            pieces, info = (prints.glued if glue else prints.one_piece)(scene, title, detail, fine), {}
-        info.update(hill=round(scene.hill, 1), stretch=scene.stretch, base=base, rides=len(tracks), sea=scene.sea)
+            pieces = (prints.glued if glue else prints.one_piece)(scene, title, detail, fine, mount, magnet)
+        info.update(hill=round(scene.hill, 1), stretch=scene.stretch, base=base, rides=len(tracks), sea=scene.sea, source="Mapterhorn" if prints.SOURCES[source][0] else "Terrain Tiles")
+        if glue and want.get("qr"):
+            address = str(want.get("address", "")).strip()
+            if not re.fullmatch(r"https?://[!-~]{3,190}", address):
+                raise prints.PrintError("The QR code needs a web address that starts with https://")
+            pieces.append(prints.qr_tag(address, (0, min(p["at"][1] for p in pieces if p["at"]) - 45)))
     info["glue"] = glue
-    groups = [[p for p in pieces if bool(p.get("glue")) == g] for g in (False, True)]
-    groups, tower = [g for g in groups if g], 0 if glue else prints.TOWER     # level color changes don't need a prime tower
+    # One file for each set of filaments: (what's in it, its pieces, how far its slot numbers are from 1)
+    sets = {"terrain": 0, "route and title": 4, "lakes": 8, "days": 9}
+    groups = {k: [] for k in sets}
+    for p in pieces:
+        slot = p["parts"][0][1]
+        groups["terrain" if not p.get("glue") else "days" if slot > 9 else "lakes" if slot > 8 else "route and title"].append(p)
+    groups, tower = [(k, g) for k, g in groups.items() if g], 0 if glue or kind == "test" else prints.TOWER     # level color changes don't need a prime tower
+
+    def plated(g):
+        """Loose pieces go on a plate for each color, so nothing swaps filament but the lettering."""
+        if not g[0].get("glue"):
+            return prints.pack(g, bed, tower)
+        color = lambda p: 6 if p["parts"][0][1] == 7 else p["parts"][0][1]
+        return [x for c in sorted(set(map(color, g))) for x in prints.pack([p for p in g if color(p) == c], bed, tower)]
     name = re.sub(r"[^\w\- ]+", "", title or "ride").strip()[:60] or "ride"
     if form == "preview":
         try:
-            plates = [p for g in groups for p in prints.pack(g, bed, tower)]
+            plates = [p for _, g in groups for p in plated(g)]
             info.update(plates=len(plates), tower=glue or all(t for _, t in plates))
         except prints.PrintError as e:
             info["problem"] = str(e)
@@ -424,13 +525,10 @@ def make_print(token, want):
             return prints.as_stl(pieces[0]["parts"]), "model/stl", name + ".stl"
         return prints.bundle([(f"{p['name']}.stl", prints.as_stl(p["parts"])) for p in pieces]), "application/zip", name + " STL.zip"
     files = []
-    for g in groups:
-        glued = bool(g[0].get("glue"))
-        label = name + (", route and title" if glued else ", terrain" if len(groups) > 1 else "")
-        if glued:                                                              # these print with their own filaments, from slot 1
-            g = [{**p, "parts": [(a, b - 4, c) for a, b, c in p["parts"]]} for p in g]
-        tints = colors and (colors[4:7] + ["#9b9ea0"] if glued else colors[:4])
-        plates = prints.pack(g, bed, tower)
+    for what, g in groups:
+        label, less = name + (f", {'title' if days and what == 'route and title' else what}" if len(groups) > 1 else ""), sets[what]
+        plates = [([({**p, "parts": [(a, b - less, c) for a, b, c in p["parts"]]}, x, y) for p, x, y in items], t) for items, t in plated(g)]
+        tints = colors and ((colors[8:9] if what == "lakes" else colors[less:less + 4]) + ["#9b9ea0"] * 3)[:4]
         if printer or len(plates) == 1:
             files.append((label + ".3mf", prints.as_3mf(plates, label, bed, printer, tints, layer)))
         else:
@@ -438,6 +536,45 @@ def make_print(token, want):
     if len(files) == 1:
         return files[0][1], "model/3mf", files[0][0]
     return prints.bundle(files), "application/zip", name + " 3MF.zip"
+
+
+def dress(scene, want, routes, rides, days, steep, info, form):
+    """Adds what the page asked for to a glued map: route colors, lakes and rivers, and flags on the passes."""
+    if days:
+        paths = {}
+        for k, t in routes:
+            paths.setdefault(k, []).append(scene.mm(t))
+        scene.days = [(name, [t for k in ids for t in paths[k]]) for name, ids in by_day(set(paths), rides)]
+    if steep:
+        if len(routes) > 60:
+            raise prints.PrintError("Steep climbs can be shown for up to 60 rides at a time.")
+        scene.steep = [scene.mm(t) for t in climbs([k for k, _ in routes], number_or(want.get("limit"), 3, 20, 6), scene.scale)]
+        info["steep"] = len(scene.steep)
+    if want.get("water") or want.get("flags"):
+        x, y = np.meshgrid(scene.x0 + np.linspace(0, scene.W, 9) / scene.scale, scene.y0 + np.linspace(0, scene.D, 9) / scene.scale)
+        lat, lon = scene.proj.to_latlon(x, y)
+        try:
+            found = landmarks.near((lat.min(), lon.min(), lat.max(), lon.max()))
+        except (requests.RequestException, ValueError, KeyError, OSError) as e:
+            print("lakes and rivers:", type(e).__name__, flush=True)
+            if form != "preview":
+                raise prints.PrintError("The lakes, rivers and passes couldn't be downloaded. Try again in a few minutes, or untick them.")
+            found = {"lakes": [], "rivers": [], "passes": []}
+            info["missing"] = True
+        if not want.get("water"):
+            found["lakes"] = found["rivers"] = []
+        scene.add_places(found, bool(want.get("metric")), bool(want.get("flags")))
+        if want.get("flags") and want.get("kind") == "ride":                   # the top of the ride, unless a pass is right there
+            trail = np.concatenate(scene.route)
+            high = scene.altitude(trail)
+            k = int(np.argmax(high))
+            if all(math.hypot(*(trail[k] - w[0])) > 10 for w in scene.wants):
+                scene.wants.append((trail[k], "High point", float(high[k]), bool(want.get("metric"))))
+        info.update(lakes=len(scene.lakes), rivers=len(scene.rivers), passes=len(scene.wants))
+
+
+def number_or(v, low, high, default):
+    return default if v in (None, "") else min(high, max(low, float(v)))
 
 
 def ride_starts():

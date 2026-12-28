@@ -4,7 +4,7 @@ A dashboard that pulls your rides from Strava and shows them on a map with the m
 
 - **Stage profiles.** Each ride gets an elevation profile with your photos pinned where you took them. Move along it to follow the ride, or play the photos in order.
 - **All your rides on one map**, with search and grouping by year or country.
-- **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Terrain comes in four colors, with the route and a title plaque to glue in. Downloads are 3MF files with the colors set, or one-color STL files.
+- **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Terrain comes in four colors, with the route, lakes, pass flags and a title plaque to glue in. Downloads are 3MF files with the colors set, or one-color STL files.
 - **Friends.** Rides are tagged with the people Immich recognizes in their photos. Add or remove friends yourself, and filter rides by who was there.
 - **Public country pages.** Share a country's rides with a link. Other riders can download routes as GPX, take just a part, or plan a new route on the roads you've ridden.
 - **Locations for camera photos.** Photos without GPS get one from your position on the ride at that moment. Photos that already have a location are never changed.
@@ -46,7 +46,17 @@ For rides that aren't on Strava, put `.gpx` files in `state/gpx`. To correct a c
 
 Open a ride, or pick a country, and choose **Make a 3D print**. The 3MF file keeps each color as its own part, set to filament slots 1 to 4: base, land, route, and lettering with photo spots. It opens that way in Orca Slicer, Bambu Studio and Snapmaker Orca. Other slicers may ask you to pick a filament for each part.
 
-**Terrain in four colors.** By default the land is printed in four colors by height, and the route and title are separate pieces to glue in. The download is a ZIP with two 3MF files, one for the terrain and one for the pieces, because they use different filaments. Each color change is level, so a print swaps filament only a few times and needs no prime tower. The route drops into a flat-bottomed slot with 0.2 mm of room on each side, and the title plaque sits in a shallow pocket. You can also print the route and title in one go, on one-color terrain.
+**Terrain in four colors.** By default the land is printed in four colors by height, and the route and title are separate pieces to glue in. The download is a ZIP with a 3MF for each set of filaments: terrain, route and title, and lakes or days if the print has them. Each color change in the terrain is level, so a print swaps filament only a few times and needs no prime tower. The route drops into a flat-bottomed slot, and the title plaque sits in a shallow pocket. You can also print the route and title in one go, on one-color terrain, without the extras below.
+
+**Fit.** Glued-in pieces have 0.2 mm of space on each side. Printers differ, so download the fit test first: push its strip into the five slots, and enter the space of the one that fits snugly. It also has a tile key and three magnet holes to try.
+
+**Route pieces.** Print the route in one color, in a color for each day of a trip (up to 40 days, four colors taking turns), or with the steep climbs in their own color. Climbs need rides with altitude.
+
+**Lakes, rivers and flags.** Lakes are flat pieces that sit level with the shore, and rivers are grooves. Small flags stand in holes beside the route, with the name and height of each pass you rode over. Maps wider than 600 km show only the world's larger lakes and rivers, and no passes.
+
+**QR code tag.** A small tag that opens a web address. It fills in the country's public page if you've shared one. Print it light with dark squares, or phones may not read it.
+
+**Mounting.** Holes underneath for magnets of the size you enter, or slots that slide down onto screws with heads up to 8.5 mm wide and shafts up to 4 mm. Both make the plate thicker where they need to.
 
 Ridges and valleys are sharpened a little so they show at print size. To change how much, edit `CRISP` in `dashboard/prints.py`.
 
@@ -56,7 +66,7 @@ Ridges and valleys are sharpened a little so they show at print size. To change 
 
 **Several plates in one file.** Slicers only keep a layout of several plates when the file also holds full printer settings. To get that, save any project from Orca Slicer, Snapmaker Orca or Bambu Studio with your printer and four filaments chosen, and copy it to `state/printer.3mf`. Its printer, filament and print settings are used for every print. Without it, you get a ZIP with one 3MF for each plate, laid out for the bed size you enter.
 
-Making a print of an area downloads its terrain from a public AWS data set, so that service sees roughly which area you asked for.
+Making a print downloads its terrain from [Mapterhorn](https://mapterhorn.com), or from a public AWS data set when Mapterhorn doesn't answer. Lakes, rivers and passes come from the public [Overpass](https://wiki.openstreetmap.org/wiki/Overpass_API) service. Those services see roughly which area you asked for. Answers are kept in the `terrain` volume, so the same area is only asked for once. To use other servers, set `TERRAIN_URL` (512 pixel terrarium tiles), `TERRAIN_BACKUP_URL` (256 pixels) or `OVERPASS_URL` in the dashboard's environment.
 
 ## Share a country
 
@@ -96,4 +106,4 @@ Your routes can show where you live. Only the Immich user whose API key is in `u
 
 ## Credits
 
-Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors. Country outlines from [Natural Earth](https://www.naturalearthdata.com). Terrain from [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), which combines [many public sources](https://github.com/tilezen/joerd/blob/master/docs/attribution.md). Maps drawn with [Leaflet](https://leafletjs.com), 3D previews with [three.js](https://threejs.org). Not affiliated with Strava or Immich.
+Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors. Country outlines, and lakes and rivers on large maps, from [Natural Earth](https://www.naturalearthdata.com). Terrain [© Mapterhorn](https://mapterhorn.com/attribution), or from [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), which combines [many public sources](https://github.com/tilezen/joerd/blob/master/docs/attribution.md). Maps drawn with [Leaflet](https://leafletjs.com), 3D previews with [three.js](https://threejs.org). Not affiliated with Strava or Immich.
