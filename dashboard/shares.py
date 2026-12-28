@@ -539,8 +539,8 @@ def find(country):
     return next(((i, s) for i, s in index().items() if s["country"] == country), (None, None))
 
 
-def build(country, ids, title, names, trim, ends, photos, fetch, job):
-    """Writes a draft. photos: {ride: the photos you chose}. fetch: gets a photo from Immich. ends: {ride: its start and finish} for all your rides, for finding the places to hide."""
+def build(country, ids, title, names, trim, ends, photos, fetch, prints, job):
+    """Writes a draft. photos: {ride: the photos you chose}. fetch: gets a photo from Immich. prints: whether visitors can make 3D prints. ends: {ride: its start and finish} for all your rides, for finding the places to hide."""
     files, key = exported(), secret()
     rides, loaded = [], []
     for id in ids:
@@ -631,11 +631,11 @@ def build(country, ids, title, names, trim, ends, photos, fetch, job):
             r["name"] = f"{r['name']} {k + 1}"
     job["roads"] = True
     write(draft, "roads.json", roads([p[:, :3] for p in everything]))
-    write(draft, "index.json", {"title": title, "country": country, "rides": rides, "dist": round(total), "climb": round(up), "gaps": bool(touched)})
+    write(draft, "index.json", {"title": title, "country": country, "rides": rides, "dist": round(total), "climb": round(up), "gaps": bool(touched), "prints": prints})
     with lock:
         all_ = index()
         share = all_.get(id_, share)
-        share.update(draft={"title": title, "names": names, "trim": trim, "ids": ids, "rides": len(rides), "hidden": len(hidden), "photos": [p["id"] for v in photos.values() for p in v], "shown": shown, "left": asked - len(shots), "failed": len(shots) - shown, "at": time.time()})
+        share.update(draft={"title": title, "names": names, "trim": trim, "prints": prints, "ids": ids, "rides": len(rides), "hidden": len(hidden), "photos": [p["id"] for v in photos.values() for p in v], "shown": shown, "left": asked - len(shots), "failed": len(shots) - shown, "at": time.time()})
         shutil.rmtree(os.path.join(folder, "draft"), ignore_errors=True)
         os.replace(draft, os.path.join(folder, "draft"))
         all_[id_] = share

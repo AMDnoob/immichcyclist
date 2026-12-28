@@ -11,7 +11,8 @@ WEB = os.environ.get("WEB_DIR", "/web")
 CLOSE, WIDE = 130, 600   # km: up to here every river, and up to here only the ones with an encyclopedia entry
 KEEP = 90 * 86400
 AGENT = "immichcyclist/1.0 (self-hosted ride dashboard)"
-big = {}
+MOST = 90              # questions a day. The service asks apps to stay under about 100.
+big, asked = {}, []
 
 
 def ask(box, close):
@@ -29,6 +30,10 @@ def ask(box, close):
                 return json.load(f)
     except (OSError, ValueError):
         pass
+    asked[:] = [t for t in asked if t > time.time() - 86400]
+    if len(asked) >= MOST:
+        raise ValueError("enough for today")
+    asked.append(time.time())
     r = requests.post(URL, data={"data": q}, headers={"User-Agent": AGENT}, timeout=60)
     r.raise_for_status()
     found = r.json()

@@ -7,6 +7,7 @@
 <title>immichcyclist</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M1 28 11 13l6 7 7-14 7 22z' fill='%2314304a'/><circle cx='24' cy='6' r='5' fill='%23d6006c'/></svg>">
 <link rel="stylesheet" href="/leaflet/leaflet.css">
+<link rel="stylesheet" href="/print.css?v=1">
 <style>
 @font-face { font-family: Overpass; src: url(/overpass.woff2) format("woff2"); font-weight: 100 900; font-display: swap; }
 :root { --ink: #14304a; --slate: #52697b; --mist: #e6edf1; --line: #c9d6de; --white: #fff; --route: #d6006c; --g0: #a9bfcc; --g1: #6d8ca1; --g2: #b0467f; --g3: #d6006c; }
@@ -125,36 +126,6 @@ button { cursor: pointer; }
 #sharing button:disabled { opacity: .6; cursor: default; }
 #back { display: none; }
 
-#print { position: fixed; inset: 0; z-index: 2000; background: var(--mist); display: grid; grid-template-columns: minmax(0, 1fr) 340px; }
-#view { position: relative; min-width: 0; min-height: 0; }
-#view canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
-#view canvas:active { cursor: grabbing; }
-#view p { position: absolute; left: 24px; bottom: 16px; margin: 0; color: var(--slate); max-width: calc(100% - 48px); }
-#state { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; font-weight: 650; pointer-events: none; }
-#print form { background: var(--white); border-left: 1px solid var(--line); padding: 20px 22px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
-#print h2 { margin: 0; font-size: 23px; font-weight: 850; letter-spacing: -.01em; line-height: 1.2; }
-#print fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
-#print legend, #print .name { font-weight: 650; padding: 0; margin-bottom: 6px; display: block; }
-#print label { display: block; }
-#print input[type=text], #print input[type=url] { width: 100%; padding: 9px 10px; border: 1.5px solid var(--line); border-radius: 4px; font-size: 16px; }
-#print input[type=range] { width: 100%; accent-color: var(--route); margin: 4px 0 0; }
-#print input[type=radio], #print input[type=checkbox] { accent-color: var(--route); width: 17px; height: 17px; margin: 0; flex: none; }
-#print .pick { display: flex; gap: 9px; align-items: center; padding: 5px 0; }
-#print .row { display: flex; justify-content: space-between; align-items: baseline; }
-#print .slot { display: grid; grid-template-columns: 34px 1fr auto; gap: 10px; align-items: center; padding: 4px 0; }
-#print .slot input { width: 34px; height: 28px; padding: 0; border: 1.5px solid var(--line); border-radius: 4px; background: none; }
-#print .also { margin-top: 12px; }
-#print .mm { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 4px 0; }
-#print .mm > :last-child { white-space: nowrap; color: var(--slate); }
-#print input[type=number] { width: 92px; padding: 7px 9px; border: 1.5px solid var(--line); border-radius: 4px; font-size: 16px; text-align: right; color: var(--ink); appearance: textfield; }
-#print input[type=number]::placeholder { color: var(--slate); opacity: 1; }
-#print input[type=number]:disabled { background: var(--mist); color: var(--slate); }
-#print input::-webkit-inner-spin-button { display: none; }
-#print .get { display: grid; gap: 8px; margin-top: auto; }
-#print .second { border: 1.5px solid var(--ink); background: none; border-radius: 4px; padding: 10px 16px; font-weight: 650; }
-#print .second:hover { background: var(--mist); }
-#print .second:disabled { opacity: .6; cursor: default; }
-#print .small { font-size: 13.5px; color: var(--slate); margin: 0; }
 
 #stage { position: relative; min-height: 0; background: #d5dfe5; overflow: hidden; }
 #map { position: absolute; inset: 0; background: #d5dfe5; font: inherit; z-index: 0; }
@@ -205,8 +176,6 @@ button { cursor: pointer; }
   #back { display: inline-block; }
   #title { padding: 10px 16px; }
   #title h2 { font-size: 21px; }
-  #print { grid-template-columns: minmax(0, 1fr); grid-template-rows: 44vh minmax(0, 1fr); }
-  #print form { border-left: 0; border-top: 1px solid var(--line); padding: 16px; }
   #view p { left: 14px; bottom: 8px; font-size: 13.5px; }
   #facts { gap: 20px; } #facts dd { font-size: 17px; }
   #profile { padding: 6px 14px 6px; }
@@ -269,6 +238,6 @@ button { cursor: pointer; }
 </div>
 
 <script src="/leaflet/leaflet.js"></script>
-<script src="/app.js?v=12"></script>
+<script src="/app.js?v=13"></script>
 </body>
 </html>

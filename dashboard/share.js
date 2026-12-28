@@ -137,6 +137,7 @@ function mark() {
   L.polyline(drawn(segs), { color: "#d6006c", weight: 5, opacity: 1, interactive: false }).addTo(picked);
   $("#foot h2").textContent = path.name;
   $("#facts").textContent = (whole ? "" : "Chosen part: ") + far(d) + (up >= 1 ? ", " + high(up) + " of climbing, highest point " + high(segs.reduce((h, q) => q.reduce((k, p) => Math.max(k, p[2]), h), -1e9)) : "") + (path.against > 200 ? ". " + far(path.against) + " goes the opposite way to these rides, so check for one-way streets." : tab === "rides" && whole ? ". Drag the ends of the profile to take just a part." : "");
+  $("#print-one").hidden = tab !== "rides" || !data.prints;
   $("#get").textContent = whole ? "Download GPX" : "Download this part";
 }
 const drawn = segs => segs.map(s => s.map(p => [p[0], p[1]]));
@@ -186,6 +187,19 @@ function save(name, tracks) {
 }
 $("#get").onclick = () => { const name = tab === "plan" ? $("#route-name").value.trim() || path.name : path.name + (part[0] === 0 && part[1] === 1 ? "" : ", part"); save(name, [{ name, segs: pieces() }]); };
 $("#all").onclick = () => save(data.title, data.rides.map(r => ({ name: r.name, segs: r.lines.map(line) })));
+
+/* ---------- 3D prints ---------- */
+let printPage = null;
+async function print3d(subject) {
+  try { printPage ||= await import("/print.js?v=8"); } catch { return alert("The 3D preview didn't load. Reload the page to try again."); }
+  printPage.open(subject, { el, num, far, high, metric, the: c => c, day: () => "", country: data.country, config: { bed: [256, 256] },
+    shared: { print: base + "/print" + (draft ? "?draft" : ""), page: location.origin + base } });
+}
+$("#print-all").onclick = () => print3d({ kind: "country", country: data.country, rides: data.rides.map(r => ({ ...r })) });
+$("#print-one").onclick = () => {
+  const r = data.rides[chosen], P = path.points;
+  print3d({ kind: "ride", ride: { id: chosen, name: r.name, type: "Ride", dist: r.dist, climb: r.climb, points: P.map(p => [p[3], p[2]]), photos: shots(chosen) } });
+};
 
 /* ---------- planning a route on roads from these rides ---------- */
 let net = null, stops = [], legs = [], web = null;
@@ -327,6 +341,6 @@ addEventListener("hashchange", () => { if (tab === "rides") hash(); else if (/^#
 let wait; addEventListener("resize", () => { clearTimeout(wait); wait = setTimeout(() => { if (map) { map.invalidateSize({ animate: false }); if (path) profile(); } }, 150); });
 (async () => {
   try { data = await get("index.json"); } catch { $("#gone").hidden = false; return; }
-  $("#app").hidden = false; $("#draft").hidden = !draft; $("h1:not(#gone h1)").textContent = data.title; document.title = data.title; $("#gaps").hidden = !data.gaps;
+  $("#app").hidden = false; $("#draft").hidden = !draft; $("h1:not(#gone h1)").textContent = data.title; document.title = data.title; $("#gaps").hidden = !data.gaps; $("#print-all").hidden = !data.prints;
   words(); list(); drawMap(); hash();
 })();

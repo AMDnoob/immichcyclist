@@ -7,6 +7,7 @@
 <title>Shared rides</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M1 28 11 13l6 7 7-14 7 22z' fill='%2314304a'/><circle cx='24' cy='6' r='5' fill='%23d6006c'/></svg>">
 <link rel="stylesheet" href="/leaflet/leaflet.css">
+<link rel="stylesheet" href="/print.css?v=1">
 <style>
 @font-face { font-family: Overpass; src: url(/overpass.woff2) format("woff2"); font-weight: 100 900; font-display: swap; }
 :root { --ink: #14304a; --slate: #52697b; --mist: #e6edf1; --line: #c9d6de; --white: #fff; --route: #d6006c; --g0: #a9bfcc; --g1: #6d8ca1; --g2: #b0467f; --g3: #d6006c; }
@@ -31,6 +32,7 @@ h1 { font-size: 25px; line-height: 1.15; font-weight: 850; letter-spacing: -.015
 .which button[aria-pressed=true] { color: var(--ink); border-bottom-color: var(--route); }
 #rides-tab { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 #order { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 20px; }
+#print-all { margin-top: 12px; }
 #order select { padding: 7px 8px; border: 1.5px solid var(--line); border-radius: 4px; background: var(--white); }
 #rides { list-style: none; margin: 0; padding: 0; overflow-y: auto; flex: 1; }
 #rides button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 9px 20px; }
@@ -71,6 +73,7 @@ button:disabled { opacity: .5; cursor: default; }
 .here { width: 18px; height: 18px; border-radius: 50%; background: var(--route); border: 4px solid var(--white); box-shadow: 0 0 0 2px var(--route); }
 #foot { min-width: 0; background: var(--white); border-top: 1px solid var(--line); padding: 14px 24px 12px; }
 #foot .top { display: flex; justify-content: space-between; align-items: center; gap: 10px 28px; flex-wrap: wrap; }
+#print-one { padding: 9.5px 16px; }
 #foot h2 { font-size: 19px; font-weight: 850; letter-spacing: -.01em; line-height: 1.2; overflow-wrap: anywhere; }
 #plot { position: relative; height: 130px; margin-top: 12px; touch-action: pan-y; }
 #plot svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
@@ -104,6 +107,7 @@ button:disabled { opacity: .5; cursor: default; }
     <header>
       <h1></h1>
       <p class="quiet" id="sum"></p>
+      <button class="second" id="print-all" hidden>Make a 3D print</button>
       <div class="which"><button data-tab="rides" aria-pressed="true">Rides</button><button data-tab="plan" aria-pressed="false">Plan a route</button></div>
     </header>
     <div id="rides-tab">
@@ -121,7 +125,7 @@ button:disabled { opacity: .5; cursor: default; }
   <div id="main">
     <div id="stage"><div id="map"></div></div>
     <section id="foot" aria-label="Elevation and download" hidden>
-      <div class="top"><div><h2></h2><p class="quiet" id="facts"></p></div><button class="main-button" id="get">Download GPX</button></div>
+      <div class="top"><div><h2></h2><p class="quiet" id="facts"></p></div><span class="acts"><button class="second" id="print-one" hidden>Make a 3D print</button><button class="main-button" id="get">Download GPX</button></span></div>
       <div id="strip" hidden></div>
       <div id="plot"><svg aria-hidden="true"></svg></div>
     </section>
@@ -132,6 +136,6 @@ button:disabled { opacity: .5; cursor: default; }
   <div class="bar"><button class="second" id="prev">Previous</button><button class="second" id="next">Next</button><p></p><button class="second" id="shut">Close</button></div>
 </dialog>
 <script src="/leaflet/leaflet.js"></script>
-<script src="/share.js?v=2"></script>
+<script src="/share.js?v=3"></script>
 </body>
 </html>

@@ -349,11 +349,17 @@ def by_day(ids, rides):
     return [(f"Day {k + 1}, {datetime.fromisoformat(d):%b} {int(d[8:])}", v) for k, (d, v) in enumerate(days.items())]
 
 
-def climbs(ids, limit, scale):
-    """The stretches ridden uphill at limit % or more, long enough to print as their own piece. scale: mm per meter on the ground."""
+def by_ride(page, ids):
+    """A shared page doesn't say which day a ride was, so there each ride gets its own color."""
+    if len(ids) > 40:
+        raise prints.PrintError(f"There are {len(ids)} rides here. A color for each ride works for up to 40.")
+    return [(prints.clean(page["rides"][n]["name"], 60) or f"Ride {n + 1}", [n]) for n in sorted(ids)]
+
+
+def climbs(rides, limit, scale):
+    """The stretches ridden uphill at limit % or more, long enough to print as their own piece. rides: [{"p": points, "a": altitudes}]. scale: mm per meter on the ground."""
     out = []
-    for id in ids:
-        t = load_track(id) or {}
+    for t in rides:
         P, A = t.get("p") or [], t.get("a") or []
         if len(P) < 3 or len(A) != len(P):
             continue
@@ -387,21 +393,81 @@ def climbs(ids, limit, scale):
 down = {}                # terrain source -> when it last failed
 
 
-def make_print(token, want):
+def public_rides(id, want, draft):
+    """What a shared page's visitors can print: only what's in the page's finished files, so never the hidden parts."""
+    data = shares.page(id, "index.json", draft)
+    data = data and json.loads(gzip.decompress(data))
+    if not data or not data.get("prints"):
+        return None
+    wanted, rides = [int(want["id"])] if want.get("kind") == "ride" else range(len(data["rides"])), {}
+    for n in wanted:
+        file = shares.page(id, f"r/{n}.json", draft) if 0 <= n < len(data["rides"]) else None
+        if file:
+            pieces = [{"p": [list(q) for q in decode(p["line"], 100000)], "a": p.get("alt") or []} for p in json.loads(gzip.decompress(file))["pieces"]]
+            rides[n] = {"name": data["rides"][n]["name"], "pieces": pieces, "photos": [{"lat": p[1], "lon": p[2], "d": p[3]} for p in data["rides"][n].get("photos", [])]}
+    return {"country": data["country"], "rides": rides}
+
+
+def public_ride(r):
+    """A shared ride the way ride_detail gives it."""
+    points, d = [], 0.0
+    for piece in r["pieces"]:
+        P, A = piece["p"], piece["a"]
+        for k, q in enumerate(P):
+            d += meters(P[k - 1], q) if k else 0
+            points.append([d, A[k] if len(A) == len(P) else None, *q])
+    if any(p[1] is None for p in points):
+        points = [[p[0], None, *p[2:]] for p in points]
+    return {"points": points, "photos": r["photos"]}
+
+
+class Turns:
+    """Keeps visitors from tying up the computer: a limit each, a limit for everyone together, and recent previews kept to hand out again."""
+    def __init__(self):
+        self.lock, self.asked, self.waiting, self.kept = threading.Lock(), {}, 0, {}
+
+    def take(self, who, big):
+        now = time.time()
+        with self.lock:
+            for k in [k for k, v in self.asked.items() if v[-1][0] < now - 3600]:
+                del self.asked[k]
+            mine, every = self.asked.get(who, []), [x for v in self.asked.values() for x in v]
+            count = lambda list_, b: sum(t > now - 3600 and x == b for t, x in list_)
+            if count(mine, big) >= (8 if big else 90) or count(every, big) >= (40 if big else 400) or self.waiting >= 4:
+                return False
+            self.asked.setdefault(who, []).append((now, big))
+            self.waiting += 1
+            return True
+
+    def done(self):
+        with self.lock:
+            self.waiting -= 1
+
+    def keep(self, key, value):
+        with self.lock:
+            self.kept[key] = value
+            while len(self.kept) > 1 and (len(self.kept) > 30 or sum(len(v[0]) for v in self.kept.values()) > 80_000_000):
+                self.kept.pop(next(iter(self.kept)))
+
+
+turns = Turns()
+
+
+def make_print(token, want, page=None):
     """The print from the best terrain source that answers. A map never mixes sources, since their heights differ a little."""
     for k in range(len(prints.SOURCES)):
         if time.time() - down.get(k, 0) < 600 and k + 1 < len(prints.SOURCES):
             continue
         try:
-            return build_print(token, want, k)
+            return build_print(token, want, k, page)
         except prints.SourceDown:
             down[k] = time.time()
             print("terrain source", prints.SOURCES[k][1].split("/")[2], "isn't answering", flush=True)
     raise prints.PrintError("The terrain couldn't be downloaded. Check the internet connection and try again.")
 
 
-def build_print(token, want, source):
-    """Builds a print from the page's choices. Returns (file, content type, name)."""
+def build_print(token, want, source, page=None):
+    """Builds a print from the page's choices. page: a shared page's rides, for its visitors. Returns (file, content type, name)."""
     def number(name, low, high, default=None):
         v = want.get(name)
         if v in (None, ""):
@@ -420,7 +486,9 @@ def build_print(token, want, source):
     mount = mount if mount in ("magnets", "wall") and want.get("style") != "profile" else None
     glue = want.get("color") == "glue" and want.get("style") != "profile"      # four-color terrain, with the route and title made to glue in
     base = max(number("base", 1.2, 20, prints.BASE), 5 if keys else 1.6 if cut else 1.2, {"magnets": magnet[1] + (1.8 if glue else 1), "wall": 6.2}.get(mount, 0))
-    printer = prints.settings(os.path.join(STATE, "printer.3mf"))
+    if page:
+        long, width, depth = min(long, 800), width and min(width, 800), depth and min(depth, 800)
+    printer = None if page else prints.settings(os.path.join(STATE, "printer.3mf"))      # its settings are the owner's
     bed = printer[2] if printer else (number("bedx", 100, 1000, BED[0]), number("bedy", 100, 1000, BED[1]))
     colors = want.get("colors")
     colors = colors if isinstance(colors, list) and len(colors) == 13 and all(re.fullmatch(r"#[0-9a-fA-F]{6}", str(c)) for c in colors) else None
@@ -435,23 +503,23 @@ def build_print(token, want, source):
     extra = (0, 0) if cut else (2 * prints.FRAME, 2 * prints.FRAME + ((prints.STRIP if glue else 17) if title or detail else 0))
     scene = None
     if kind == "ride":
-        d = ride_detail(token, int(want["id"]))
+        d = ride_detail(token, int(want["id"])) if not page else public_ride(page["rides"][int(want["id"])]) if int(want["id"]) in page["rides"] else None
         if not d:
             raise prints.PrintError("That ride isn't here anymore.")
         spots = d["photos"] if want.get("photos") else []
         if want.get("style") == "profile":
             pieces, info = prints.profile([p[:2] for p in d["points"]], [p["d"] for p in spots if p["d"] is not None], title, detail, width or long, number("height", 35, 400), number("thick", 3, 60, 11), fine)
         else:
-            routes = full_routes([d])
+            routes = full_routes([d]) if not page else [(int(want["id"]), p["p"]) for p in page["rides"][int(want["id"])]["pieces"]]
             tracks, days = [t for _, t in routes], False
             lats, lons = [p[0] for t in tracks for p in t] or [0], [p[1] for t in tracks for p in t] or [0]
             near = close_to(lats, lons)
             scene = prints.Scene(tracks, [(p["lat"], p["lon"]) for p in spots if p["lat"] is not None], long, width, depth, hill, base, None, near, extra=extra, source=source)
     elif kind == "country":
-        where = str(want["country"])
-        ids = {r["id"] for r in ride_list(token) if r["photos"]} if want.get("show") == "photos" else None
-        rides = [r for r in rides_sorted() if places.get(r["id"]) == where and not r.get("type", "").startswith("Virtual") and (ids is None or r["id"] in ids)]
-        routes = full_routes(rides)
+        where = page["country"] if page else str(want["country"])
+        ids = {r["id"] for r in ride_list(token) if r["photos"]} if want.get("show") == "photos" and not page else None
+        rides = [] if page else [r for r in rides_sorted() if places.get(r["id"]) == where and not r.get("type", "").startswith("Virtual") and (ids is None or r["id"] in ids)]
+        routes = [(n, p["p"]) for n, r in page["rides"].items() for p in r["pieces"]] if page else full_routes(rides)
         tracks = [t for _, t in routes]
         if not tracks:
             raise prints.PrintError("There are no routes to print here.")
@@ -461,7 +529,9 @@ def build_print(token, want, source):
         else:
             tracks = prints.busiest(tracks)
         spots = []
-        if want.get("photos"):
+        if want.get("photos") and page:
+            spots = [(p["lat"], p["lon"]) for r in page["rides"].values() for p in r["photos"]]
+        elif want.get("photos"):
             wanted = {r["id"] for r in rides}
             first, last = min(r["start"] for r in rides), max(r["end"] for r in rides)
             spans = sorted((r["start"], r["end"]) for r in rides if r["id"] in wanted)
@@ -485,7 +555,7 @@ def build_print(token, want, source):
     if scene:
         scene.gap = number("gap", .05, .6, prints.GAP)
         if glue:
-            dress(scene, want, routes, rides, days, steep, info, form)
+            dress(scene, want, routes, rides, days, steep, info, form, page)
         if cut:
             pieces, more = prints.tiled(scene, cut, tile, keys, title, detail, fine, bed, glue, mount, magnet)
             info.update(more)
@@ -526,7 +596,7 @@ def build_print(token, want, source):
         return prints.bundle([(f"{p['name']}.stl", prints.as_stl(p["parts"])) for p in pieces]), "application/zip", name + " STL.zip"
     files = []
     for what, g in groups:
-        label, less = name + (f", {'title' if days and what == 'route and title' else what}" if len(groups) > 1 else ""), sets[what]
+        label, less = name + (f", {'title' if days and what == 'route and title' else 'rides' if page and what == 'days' else what}" if len(groups) > 1 else ""), sets[what]
         plates = [([({**p, "parts": [(a, b - less, c) for a, b, c in p["parts"]]}, x, y) for p, x, y in items], t) for items, t in plated(g)]
         tints = colors and ((colors[8:9] if what == "lakes" else colors[less:less + 4]) + ["#9b9ea0"] * 3)[:4]
         if printer or len(plates) == 1:
@@ -538,17 +608,17 @@ def build_print(token, want, source):
     return prints.bundle(files), "application/zip", name + " 3MF.zip"
 
 
-def dress(scene, want, routes, rides, days, steep, info, form):
+def dress(scene, want, routes, rides, days, steep, info, form, page=None):
     """Adds what the page asked for to a glued map: route colors, lakes and rivers, and flags on the passes."""
     if days:
         paths = {}
         for k, t in routes:
             paths.setdefault(k, []).append(scene.mm(t))
-        scene.days = [(name, [t for k in ids for t in paths[k]]) for name, ids in by_day(set(paths), rides)]
+        scene.days = [(name, [t for k in ids for t in paths[k]]) for name, ids in (by_day(set(paths), rides) if not page else by_ride(page, set(paths)))]
     if steep:
-        if len(routes) > 60:
+        if len(dict(routes)) > 60:
             raise prints.PrintError("Steep climbs can be shown for up to 60 rides at a time.")
-        scene.steep = [scene.mm(t) for t in climbs([k for k, _ in routes], number_or(want.get("limit"), 3, 20, 6), scene.scale)]
+        scene.steep = [scene.mm(t) for t in climbs((p for k in dict(routes) for p in page["rides"][k]["pieces"]) if page else (load_track(k) or {} for k, _ in routes), number_or(want.get("limit"), 3, 20, 6), scene.scale)]
         info["steep"] = len(scene.steep)
     if want.get("water") or want.get("flags"):
         x, y = np.meshgrid(scene.x0 + np.linspace(0, scene.W, 9) / scene.scale, scene.y0 + np.linspace(0, scene.D, 9) / scene.scale)
@@ -646,7 +716,7 @@ def share_do(token, want):
             r = requests.get(f"{IMMICH}/assets/{id}/thumbnail?size=preview", headers=auth(token), timeout=60)
             r.raise_for_status()
             return r.content
-        shares.start(country, ids, prints.clean(want.get("title", ""), 90) or country, bool(want.get("names")), trim, ends, photos, fetch)
+        shares.start(country, ids, prints.clean(want.get("title", ""), 90) or country, bool(want.get("names")), trim, ends, photos, fetch, bool(want.get("prints")))
     elif do == "publish":
         shares.publish(country)
     elif do == "stop":
@@ -781,6 +851,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({}, extra=[("Set-Cookie", "immichcyclist=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
         if self.path == "/api/print":
             return self.make(body)
+        m = re.fullmatch(rf"/share/({shares.ID})/print(\?draft)?", self.path)
+        if m:
+            return self.make_shared(m[1], bool(m[2]), body)
         if self.path == "/api/share":
             return self.share(body)
         if self.path == "/api/friends":
@@ -908,6 +981,53 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
+    def visitor(self):
+        """Who's asking. Behind the web server on this network, that's the last address it adds."""
+        near = self.client_address[0]
+        sent = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
+        return sent if sent and re.match(r"(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|::ffff:|f[cd])", near) else near
+
+    def make_shared(self, id, draft, body):
+        """A print for a visitor of a shared page. No sign-in, so it's limited, and uses only the page's own files."""
+        try:
+            if "application/json" not in self.headers.get("Content-Type", "") or len(body) > 8000:
+                return self.send({"error": "not found"}, 404)
+            token = self.token()
+            owner = bool(token) and allowed(token)
+            want = json.loads(body)
+            if want["kind"] == "test":
+                want = {k: want.get(k) for k in ("kind", "form", "magnet", "deep", "colors", "bedx", "bedy")}
+            page = public_rides(id, want, draft and owner)
+            if not page:
+                return self.send({"error": "This page isn't here anymore, or its rides can't be printed."}, 404)
+            key = hashlib.sha256(json.dumps([id, draft and owner, (shares.index().get(id, {}).get("draft" if draft and owner else "live") or {}).get("at"), want], sort_keys=True).encode()).digest()
+            got = turns.kept.get(key)
+            if not got:
+                if not owner and not turns.take(self.visitor(), want.get("form") != "preview"):
+                    return self.send({"error": "Lots of prints are being made right now. Try again in a while."}, 429)
+                try:
+                    if not printing.acquire(timeout=60):
+                        return self.send({"error": "Another print is being made. Try again in a minute."}, 503)
+                    try:
+                        got = make_print(None, want, page)
+                    finally:
+                        printing.release()
+                finally:
+                    if not owner:
+                        turns.done()
+                if want.get("form") == "preview":
+                    turns.keep(key, got)
+            data, kind, name = got
+            self.send(data, kind=kind, extra=[("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name)), ("Cache-Control", "no-store")])
+        except prints.PrintError as e:
+            self.send({"error": str(e)}, 422)
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+            self.send({"error": "Those print settings don't work. Close this and try again."}, 400)
+        except requests.RequestException:
+            self.send({"error": "The dashboard can't make prints right now. Try again later."}, 502)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
     def secure(self):
         return "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
 
@@ -957,7 +1077,7 @@ class Handler(BaseHTTPRequestHandler):
         with open(full, "rb") as f:
             body = f.read()
         ext = os.path.splitext(full)[1]
-        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js", "share.html", "share.js", "sharing.js") else "max-age=604800")])
+        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js", "print.css", "share.html", "share.js", "sharing.js") else "max-age=604800")])
 
     def media(self, token, id, size):
         h = dict(auth(token), **{"Accept-Encoding": "identity"})

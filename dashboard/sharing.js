@@ -1,5 +1,5 @@
 // The owner's window for sharing a country: choose rides, look at a preview, publish, stop.
-let box = null, country, t, state, timer, kept, added, shots, picks;
+let box = null, country, t, state, timer, kept, added, shots, picks, compare = () => {};
 // shots: { ride: [photo] } once loaded. picks: the photos to put on the page.
 
 export function close() { clearTimeout(timer); if (box) { box.remove(); box = null; } }
@@ -20,7 +20,7 @@ export async function open(where, helpers) {
 async function findShots() {
   const mine = box;
   try { shots = await t.api("/api/share/photos?country=" + encodeURIComponent(country)); } catch { shots = null; }
-  if (box === mine && box) { const old = box.querySelector("#shots"); if (old) old.replaceWith(photos()); }
+  if (box === mine && box) { const old = box.querySelector("#shots"); if (old) old.replaceWith(photos()); compare(); }
 }
 
 // Photos to put on the page, by ride. None are chosen until you choose them.
@@ -29,12 +29,12 @@ function photos() {
   if (!shots) { all.append(title, el("p", { className: "quiet", textContent: "Looking for your photos" })); return all; }
   const ticked = new Set([...box.querySelectorAll("input[name=ride]:checked")].map(b => b.value)), rides = state.rides.filter(r => (shots[r.id] || []).length && ticked.has(String(r.id)));
   const open_ = new Set([...box.querySelectorAll("#shots details[open]")].map(d => d.dataset.ride)), marks = [], size = el("p", { className: "quiet", hidden: true });
-  const count = () => { let n = 0, of = 0; for (const f of marks) { const [a, b] = f(); n += a; of += b; } tally.textContent = num(n) + " of " + num(of) + " chosen"; size.hidden = n < 300; size.textContent = `The first preview with ${num(n)} photos takes a few minutes and about ${n < 2000 ? num(Math.ceil(n * .4 / 100) * 100) + " MB" : num(n * .4 / 1000, 1) + " GB"} on this dashboard's drive. You can close this window while it works.`; };
+  const count = () => { let n = 0, of = 0; for (const f of marks) { const [a, b] = f(); n += a; of += b; } tally.textContent = num(n) + " of " + num(of) + " chosen"; size.hidden = n < 300; size.textContent = `The first preview with ${num(n)} photos takes a few minutes and about ${n < 2000 ? num(Math.ceil(n * .4 / 100) * 100) + " MB" : num(n * .4 / 1000, 1) + " GB"} on this dashboard's drive. You can close this window while it works.`; if (all.isConnected) compare(); };
   all.append(el("div", { className: "row" }, title, tally,
     rides.length ? el("button", { type: "button", className: "link", textContent: "Pick all", onclick: () => { for (const r of rides) shots[r.id].forEach(x => picks.add(x)); redo(); } }) : "",
     rides.length ? el("button", { type: "button", className: "link", textContent: "5 from each ride", onclick: () => { for (const r of rides) { const p = shots[r.id]; p.forEach(x => picks.delete(x)); for (let k = 0; k < Math.min(5, p.length); k++) picks.add(p[Math.floor((k + .5) * p.length / Math.min(5, p.length))]); } redo(); } }) : "",
     rides.length ? el("button", { type: "button", className: "link", textContent: "None", onclick: () => { for (const r of rides) shots[r.id].forEach(x => picks.delete(x)); redo(); } }) : ""));
-  const redo = () => { const top = all.querySelector(".shot-rides").scrollTop, next = photos(); all.replaceWith(next); next.querySelector(".shot-rides").scrollTop = top; };
+  const redo = () => { compare(); const top = all.querySelector(".shot-rides").scrollTop, next = photos(); all.replaceWith(next); next.querySelector(".shot-rides").scrollTop = top; };
   if (!rides.length) all.append(el("p", { className: "quiet", textContent: "The rides you've ticked have no photos in Immich." }));
   const list = el("div", { className: "shot-rides" });
   for (const r of rides) {
@@ -69,7 +69,7 @@ function draw() {
 
   if (state.public) {
     const input = el("input", { type: "text", readOnly: true, value: link(), onclick: e => e.target.select() }); input.setAttribute("aria-label", "Link to the public page");
-    form.append(el("div", { className: "live" }, el("strong", { textContent: `Public now, with ${num(state.live.rides)} ${state.live.rides === 1 ? "ride" : "rides"}` }), input,
+    form.append(el("div", { className: "live" }, el("strong", { textContent: `Public now, with ${num(state.live.rides)} ${state.live.rides === 1 ? "ride" : "rides"} and ${state.live.shown ? num(state.live.shown) : "no"} ${state.live.shown === 1 ? "photo" : "photos"}` }), input,
       el("div", { className: "acts" },
         el("button", { type: "button", className: "main-button", textContent: "Copy link", onclick: async e => { try { await navigator.clipboard.writeText(link()); e.target.textContent = "Copied"; } catch { input.select(); } } }),
         el("a", { className: "second", href: link(), target: "_blank", rel: "noopener", textContent: "Open" }),
@@ -87,7 +87,7 @@ function draw() {
     el("span", {}, r.name, el("span", { className: "quiet", textContent: "  " + t.day(r.local, { month: "short", day: "numeric", year: "numeric" }) + (open_(r) ? "" : r.who === "followers_only" ? ", followers only on Strava" : r.who === "only_me" ? ", private on Strava" : ", check that it's public") })),
     el("span", { className: "quiet", textContent: t.far(r.dist) })));
   const tally = el("span", { className: "quiet" }), boxes = () => [...list.querySelectorAll("input")];
-  const count = () => { tally.textContent = num(boxes().filter(b => b.checked).length) + " of " + num(ready.length) + " chosen"; const old = form.querySelector("#shots"); if (old) old.replaceWith(photos()); };
+  const count = () => { tally.textContent = num(boxes().filter(b => b.checked).length) + " of " + num(ready.length) + " chosen"; const old = form.querySelector("#shots"); if (old) old.replaceWith(photos()); compare(); };
   list.addEventListener("change", count); count();
   const missing = state.rides.length - ready.length;
   form.append(el("div", {}, el("div", { className: "row" }, el("span", { className: "name", textContent: "Rides" }), tally,
@@ -99,16 +99,28 @@ function draw() {
   trim.value = String(last ? last.trim : 500);
   form.append(el("label", {}, el("span", { className: "name", textContent: "Hide around each ride's start and finish" }), trim),
     el("label", { className: "pick" }, el("input", { type: "checkbox", name: "names", checked: last ? last.names : true }), "Show ride names"),
+    el("label", { className: "pick" }, el("input", { type: "checkbox", name: "prints", checked: last && last.prints != null ? last.prints : true }), "Let visitors make 3D prints of these rides"),
     el("p", { className: "quiet", textContent: "Places where your rides often start or finish, like home, are always hidden for at least 1 kilometer around, on every ride. Dates, times, speeds and heart rate are never on the page." }));
 
-  const make = el("button", { type: "button", className: state.draft ? "second" : "main-button", textContent: state.draft ? "Update the preview" : "Make a preview", onclick: () => act("build", {
-    title: form.elements.title.value, ids: boxes().filter(b => b.checked).map(b => +b.value), names: form.elements.names.checked, trim: +trim.value,
-    photos: shots ? Object.entries(shots).filter(([id]) => boxes().some(b => b.checked && b.value === id)).flatMap(([, p]) => p.filter(x => picks.has(x))) : [...picks] }) });
+  const wants = () => ({ title: form.elements.title.value, ids: boxes().filter(b => b.checked).map(b => +b.value), names: form.elements.names.checked, trim: +trim.value, prints: form.elements.prints.checked,
+    photos: shots ? Object.entries(shots).filter(([id]) => boxes().some(b => b.checked && b.value === id)).flatMap(([, p]) => p.filter(x => picks.has(x))) : [...picks] });
+  const make = el("button", { type: "button", onclick: () => act("build", wants()) });
+  // A preview that no longer matches your choices can't be published: that would put the old version online
+  const publish = el("button", { type: "button", className: "main-button", textContent: state.public ? "Publish the changes" : "Publish", onclick: () => act("publish") });
+  const stale = el("p", { hidden: true, textContent: "You've made changes since this preview, and they aren't in it yet. Update the preview below, then publish." });
+  compare = () => {
+    const now = wants(), d = state.draft, set = a => [...a || []].map(String).sort().join();
+    const same = d && now.title.trim() === d.title && now.names === d.names && now.trim === d.trim && now.prints === !!d.prints && set(now.ids) === set(d.ids) && set(now.photos) === set(d.photos);
+    publish.hidden = !same; stale.hidden = !d || same;
+    make.className = d && same ? "second" : "main-button"; make.textContent = d ? "Update the preview" : state.public ? "Make a preview of the changes" : "Make a preview";
+  };
+  form.addEventListener("input", () => compare());
   if (state.draft) form.append(el("div", { className: "live" }, el("strong", { textContent: "Your preview is ready. Only you can see it." }),
     el("p", { textContent: `It has ${num(state.draft.rides)} ${state.draft.rides === 1 ? "ride" : "rides"}${state.draft.shown ? ` and ${num(state.draft.shown)} ${state.draft.shown === 1 ? "photo" : "photos"}` : ""}.${state.draft.left ? ` ${num(state.draft.left)} of the photos you chose ${state.draft.left === 1 ? "was" : "were"} taken where a ride is hidden, so ${state.draft.left === 1 ? "it's" : "they're"} left out.` : ""}${state.draft.failed ? ` ${num(state.draft.failed)} didn't load from Immich. Update the preview to try again.` : ""} Check that your home and anywhere else private is hidden. Once published, anyone with the link can see and download these routes${state.draft.shown ? " and photos" : ""}, and copies they save can't be taken back.` }),
     el("div", { className: "acts" }, el("a", { className: "second", href: link(true), target: "_blank", rel: "noopener", textContent: "Open the preview" }),
-      el("button", { type: "button", className: "main-button", textContent: state.public ? "Publish the changes" : "Publish", onclick: () => act("publish") }))));
+      publish), stale));
   form.append(el("div", { className: "acts" }, make), said);
+  compare();
   const job = state.job;
   if (job && !job.over) watch(); else if (job && job.error) said.textContent = job.error;
 }
@@ -130,7 +142,7 @@ function adding() {
 async function send(files) {
   files = [...files]; if (!files.length) return;
   const f = box.querySelector("form").elements;
-  if (f.title) kept = { title: f.title.value, names: f.names.checked, trim: +f.trim.value, ids: [...box.querySelectorAll("input[name=ride]:checked")].map(b => +b.value) };
+  if (f.title) kept = { title: f.title.value, names: f.names.checked, trim: +f.trim.value, prints: f.prints.checked, ids: [...box.querySelectorAll("input[name=ride]:checked")].map(b => +b.value) };
   const had = new Set(state.rides.filter(r => r.file).map(r => r.id)); added = new Set();      // only new rides get ticked, never one you unticked
   let good = 0, elsewhere = 0; const bad = [];
   for (const [i, file] of files.entries()) {

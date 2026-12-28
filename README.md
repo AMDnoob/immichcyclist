@@ -89,6 +89,8 @@ Nothing is public until you publish. What a page leaves out:
 - Photos, unless you choose them. Chosen photos are saved as new files without a date, place or camera, and any taken in the hidden areas are left out. Videos can't be shared.
 - Rides that aren't public on Strava, unless you tick them yourself.
 
+Visitors can also make 3D prints of the rides, unless you untick it. Those prints use only what's on the page, never your printer's settings or the hidden parts. Your computer makes them one at a time, with a limit for each visitor.
+
 Check the preview anyway. A place you started from fewer than five times is only hidden on the rides that started or finished there. Set `DASHBOARD_PUBLIC_URL` in `.env` to your dashboard's web address, so the links you copy work for other people.
 
 **Stop sharing** removes the page and its link, but can't recall files people already downloaded.

@@ -1,7 +1,7 @@
 // The 3D print page: choices on the right, a model you can turn on the left.
 import * as THREE from "/three/three.module.js";
 
-let box = null, scene, camera, renderer, model, tools, subject, latest = 0, wait, turn = { a: -.5, b: .85, far: 330 }, setup = {};
+let opener_ = null, box = null, scene, camera, renderer, model, tools, subject, latest = 0, wait, turn = { a: -.5, b: .85, far: 330 }, setup = {};
 // Filaments by slot for each kind of print. 5 to 8 are the route and title pieces, 9 the lakes and 10 to 13 the days. Each group has a file of its own.
 const glue = { 5: "#e2622a", 6: "#2b2b2b", 7: "#f1eee6", 8: "#b3202a", 9: "#3f86c4", 10: "#e2622a", 11: "#f2b632", 12: "#8a3ffc", 13: "#d6336c" }, sets = {
   plain: { 1: "#2f5f8a", 2: "#84a35c", 3: "#e2622a", 4: "#ffffff" },
@@ -15,13 +15,14 @@ export function close() {
   clearTimeout(wait); latest++;
   removeEventListener("resize", draw); removeEventListener("keydown", keys);
   clear(); renderer.dispose(); box.remove(); box = null;
-  document.querySelector("#make").focus();
+  if (opener_ && opener_.isConnected) opener_.focus();
 }
 
 const keys = e => { if (e.key === "Escape") { e.stopImmediatePropagation(); close(); } };
 
 export function open(what, helpers) {
   close();
+  opener_ = document.activeElement;
   subject = what; tools = helpers;
   setup = tools.config || {};
   const { el, num, far, high, day } = tools, r = subject.ride, land = subject.kind === "ride" && !r.type.startsWith("Virtual");
@@ -33,7 +34,7 @@ export function open(what, helpers) {
   form.append(el("div", { className: "row" }, el("h2", { textContent: "Make a 3D print" }), el("button", { type: "button", className: "link", textContent: "Close", onclick: close })));
   if (subject.kind === "ride") {
     const f = el("fieldset", {}, el("legend", { textContent: "What to print" }));
-    if (land) f.append(pick("style", "land", "The landscape, with your route on it", true));
+    if (land) f.append(pick("style", "land", "The landscape, with the route on it", true));
     if (canProfile) f.append(pick("style", "profile", "The stage profile, as a standing plaque", !land));
     form.append(f);
   } else {
@@ -42,7 +43,7 @@ export function open(what, helpers) {
   }
   form.append(el("label", {}, el("span", { className: "name", textContent: "Title" }), el("input", { type: "text", name: "title", maxLength: 90, value: subject.kind === "ride" ? r.name : subject.country })));
   form.append(el("label", {}, el("span", { className: "name", textContent: "Line below it" }), el("input", { type: "text", name: "detail", maxLength: 90,
-    value: subject.kind === "ride" ? [day(r.local, { month: "long", day: "numeric", year: "numeric" }), far(r.dist), high(r.climb)].join("   ") : num(subject.rides.length) + (subject.rides.length === 1 ? " ride" : " rides") + "   " + (tools.metric ? num(total / 1000) + " km" : num(total / 1609.344) + " mi") })));
+    value: subject.kind === "ride" ? [r.local ? day(r.local, { month: "long", day: "numeric", year: "numeric" }) : "", far(r.dist), r.climb ? high(r.climb) : ""].filter(Boolean).join("   ") : num(subject.rides.length) + (subject.rides.length === 1 ? " ride" : " rides") + "   " + (tools.metric ? num(total / 1000) + " km" : num(total / 1609.344) + " mi") })));
   const saved = (k, v) => { try { return localStorage.getItem(k) || v; } catch { return v; } };
   // An empty box means "work it out": the preview fills in what that comes to
   const size = (name, text, min, max, value, hint = "") => el("label", { className: "mm" }, el("span", { textContent: text }),
@@ -63,14 +64,15 @@ export function open(what, helpers) {
     pick("color", "glue", "Four-color terrain, with the route and title as pieces to glue in", true),
     pick("color", "plain", "One-color terrain, with the route and title printed in", false),
     setup.project ? el("label", { className: "pick", id: "smooth" }, el("input", { type: "checkbox", name: "smooth", checked: true }), "Fine 0.12 mm layers: smoother hills, slower print") : ""));
-  const dates = subject.kind === "country" ? new Set(subject.rides.map(x => (x.local || "").slice(0, 10))).size : 1;
+  // Shared pages don't say which day a ride was, so there it's a color for each ride
+  const dates = subject.kind !== "country" ? 1 : tools.shared ? subject.rides.length : new Set(subject.rides.map(x => (x.local || "").slice(0, 10))).size;
   form.append(el("fieldset", { className: "map glued" }, el("legend", { textContent: "Route pieces" }),
     pick("route", "one", "One color", true),
-    dates > 1 && dates <= 40 ? pick("route", "days", "A color for each day", false) : "",
+    dates > 1 && dates <= 40 ? pick("route", "days", tools.shared ? "A color for each ride" : "A color for each day", false) : "",
     pick("route", "steep", "Steep climbs in their own color", false),
     group("steep", el("label", { className: "mm" }, el("span", { textContent: "Steep means at least" }), el("span", {}, el("input", { type: "number", name: "limit", min: 3, max: 20, step: "any", inputMode: "decimal", value: 6 }), " %")))));
   form.append(el("fieldset", { className: "map glued" }, el("legend", { textContent: "Extras" }),
-    tick("water", "Lakes and rivers", true), tick("flags", subject.kind === "ride" ? "Flags on the passes and the high point" : "Flags on the passes you rode over", true), tick("qr", "QR code tag", false),
+    tick("water", "Lakes and rivers", true), tick("flags", subject.kind === "ride" ? "Flags on the passes and the high point" : "Flags on the passes along the way", true), tick("qr", "QR code tag", false),
     group("qr", el("label", {}, el("span", { className: "name", textContent: "Address it opens" }), el("input", { type: "url", name: "address", maxLength: 190, placeholder: "https://", value: "" })),
       el("p", { className: "small", id: "qr-note" }))));
   form.append(el("fieldset", { className: "map" }, el("legend", { textContent: "Mounting" }),
@@ -82,7 +84,7 @@ export function open(what, helpers) {
     el("button", { className: "second", type: "button", textContent: "Download the fit test", onclick: () => save("3mf", "test") })));
   if (setup.bed && !setup.project) form.append(el("fieldset", {}, el("legend", { textContent: "Your printer bed" }),
     size("bedx", "Width", 100, 1000, saved("bedx", setup.bed[0])), size("bedy", "Depth", 100, 1000, saved("bedy", setup.bed[1]))));
-  if (subject.kind === "country" || r.photos.length) form.append(el("label", { className: "pick" }, el("input", { type: "checkbox", name: "photos", checked: subject.kind === "ride" }), "Mark where you took photos"));
+  if (subject.kind === "country" || r.photos.length) form.append(el("label", { className: "pick" }, el("input", { type: "checkbox", name: "photos", checked: subject.kind === "ride" }), tools.shared ? "Mark where photos were taken" : "Mark where you took photos"));
   form.append(el("fieldset", { id: "slots" }));
   form.append(el("div", { className: "get" },
     el("button", { className: "main-button", type: "submit", textContent: "Download 3MF, for color printing" }),
@@ -91,8 +93,9 @@ export function open(what, helpers) {
   form.addEventListener("submit", e => { e.preventDefault(); save("3mf"); });
   form.noValidate = true;
   const place = subject.kind === "country" ? subject.country : tools.country, hint = form.querySelector("#qr-note");
-  hint.textContent = "Share " + (place ? tools.the(place) : "a country") + " first to have its public page filled in here, or type any address.";
-  if (place) fetch("/api/share?country=" + encodeURIComponent(place)).then(x => x.ok ? x.json() : {}).then(x => {
+  if (tools.shared) { form.elements.address.value = tools.shared.page; hint.textContent = "This is the page these rides are on."; }
+  else hint.textContent = "Share " + (place ? tools.the(place) : "a country") + " first to have its public page filled in here, or type any address.";
+  if (place && !tools.shared) fetch("/api/share?country=" + encodeURIComponent(place)).then(x => x.ok ? x.json() : {}).then(x => {
     if (!x.public || !x.live || !x.id || form.elements.address.value) return;
     form.elements.address.value = (setup.site || location.origin) + "/share/" + x.id;
     hint.textContent = "This is your public page for " + tools.the(place) + ".";
@@ -154,7 +157,7 @@ function choices(form_) {
 }
 
 async function ask(form_, kind) {
-  const r = await fetch("/api/print", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...choices(form_), ...(kind && { kind }) }) });
+  const r = await fetch(tools.shared ? tools.shared.print : "/api/print", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...choices(form_), ...(kind && { kind }) }) });
   if (r.status === 401) { location.reload(); throw new Error("signed out"); }
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "That didn't work. Try again.");
   return r;
@@ -199,7 +202,7 @@ async function preview() {
   if (head.tiles) text += ` ${head.tiles} tiles` + (head.plates ? ` on ${head.plates === 1 ? "one plate" : head.plates + " plates"}${head.glue || head.keys ? ", counting the extra pieces" : ""}.` : ".");
   else if (head.glue && head.plates) text += ` Prints on ${head.plates} ${head.plates === 1 ? "plate" : "plates"}.`;
   if (head.stretch) text += head.stretch > 1.15 ? ` Hills are ${head.stretch} times taller than life, so you can feel them.` : " Hills are close to true height.";
-  if (head.rides && choices().area === "rides") text += ` Shows ${tools.num(head.rides)} of your rides.`;
+  if (head.rides && choices().area === "rides") text += ` Shows ${tools.num(head.rides)} of ${tools.shared ? "these" : "your"} rides.`;
   const want = choices();
   if (want.route === "steep" && head.steep === 0) text += ` No climb here is ${want.limit || 6}% or more for long enough to show. Try a lower number.`;
   if (head.missing) text += " The lakes, rivers and passes couldn't be loaded, so they aren't shown.";
@@ -239,10 +242,10 @@ function slots(parts, glued) {
     el("input", { type: "color", value: tints[slot], oninput: e => { tints[slot] = e.target.value; try { localStorage.setItem("tint-sets", JSON.stringify(sets)); } catch {} for (const m of model ? model.children : []) if (m.userData.slot === slot) m.material.color.set(tints[slot]); draw(); } }),
     slot > 9 ? names[0] : names.join(", ").replace(/, ([A-Z])(?=[a-z])/g, (_, c) => ", " + c.toLowerCase()), el("span", { className: "quiet", textContent: "Slot " + (slot > 9 ? slot - 9 : slot > 8 ? 1 : slot > 4 ? slot - 4 : slot) }));
   // Days share four colors, so their names are too many to list
-  for (const [slot, names] of by) if (slot > 9) by.set(slot, [names.length > 3 ? names.map(x => x.split(",")[0].replace("Day ", "")).join(", ").replace(/^/, "Days ") : names.join("; ")]);
+  for (const [slot, names] of by) if (slot > 9) by.set(slot, [tools.shared ? (names.length > 2 ? names.slice(0, 2).join("; ") + `; and ${names.length - 2} more` : names.join("; ")) : names.length > 3 ? names.map(x => x.split(",")[0].replace("Day ", "")).join(", ").replace(/^/, "Days ") : names.join("; ")]);
   const all = [...by].sort((a, b) => a[0] - b[0]), part = (low, high, title) => { const some = all.filter(x => x[0] >= low && x[0] <= high); return some.length ? [el("span", { className: "name also", textContent: title }), ...some.map(row)] : []; };
   f.replaceChildren(el("legend", { textContent: glued ? "Filament for the terrain" : "Filament" }), ...all.filter(x => x[0] <= 4).map(row),
-    ...part(10, 13, "Filament for the days"), ...part(5, 8, glued && by.has(10) ? "Filament for the title" + ([...by.values()].flat().includes("Flags") ? " and flags" : "") : "Filament for the route and title"), ...part(9, 9, "Filament for the lakes"));
+    ...part(10, 13, tools.shared ? "Filament for the rides" : "Filament for the days"), ...part(5, 8, glued && by.has(10) ? "Filament for the title" + ([...by.values()].flat().includes("Flags") ? " and flags" : "") : "Filament for the route and title"), ...part(9, 9, "Filament for the lakes"));
 }
 
 async function save(form_, kind) {
