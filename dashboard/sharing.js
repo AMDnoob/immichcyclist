@@ -28,16 +28,17 @@ function photos() {
   const { el, num } = t, all = el("div", { id: "shots" }), title = el("span", { className: "name", textContent: "Photos" }), tally = el("span", { className: "quiet" });
   if (!shots) { all.append(title, el("p", { className: "quiet", textContent: "Looking for your photos" })); return all; }
   const ticked = new Set([...box.querySelectorAll("input[name=ride]:checked")].map(b => b.value)), rides = state.rides.filter(r => (shots[r.id] || []).length && ticked.has(String(r.id)));
-  const open_ = new Set([...box.querySelectorAll("#shots details[open]")].map(d => d.dataset.ride)), marks = [];
-  const count = () => { let n = 0, of = 0; for (const f of marks) { const [a, b] = f(); n += a; of += b; } tally.textContent = num(n) + " of " + num(of) + " chosen"; };
+  const open_ = new Set([...box.querySelectorAll("#shots details[open]")].map(d => d.dataset.ride)), marks = [], size = el("p", { className: "quiet", hidden: true });
+  const count = () => { let n = 0, of = 0; for (const f of marks) { const [a, b] = f(); n += a; of += b; } tally.textContent = num(n) + " of " + num(of) + " chosen"; size.hidden = n < 300; size.textContent = `The first preview with ${num(n)} photos takes a few minutes and about ${n < 2000 ? num(Math.ceil(n * .4 / 100) * 100) + " MB" : num(n * .4 / 1000, 1) + " GB"} on this dashboard's drive. You can close this window while it works.`; };
   all.append(el("div", { className: "row" }, title, tally,
-    rides.length ? el("button", { type: "button", className: "link", textContent: "Pick 5 from each ride", onclick: () => { for (const r of rides) { const p = shots[r.id]; p.forEach(x => picks.delete(x)); for (let k = 0; k < Math.min(5, p.length); k++) picks.add(p[Math.floor((k + .5) * p.length / Math.min(5, p.length))]); } redo(); } }) : "",
+    rides.length ? el("button", { type: "button", className: "link", textContent: "Pick all", onclick: () => { for (const r of rides) shots[r.id].forEach(x => picks.add(x)); redo(); } }) : "",
+    rides.length ? el("button", { type: "button", className: "link", textContent: "5 from each ride", onclick: () => { for (const r of rides) { const p = shots[r.id]; p.forEach(x => picks.delete(x)); for (let k = 0; k < Math.min(5, p.length); k++) picks.add(p[Math.floor((k + .5) * p.length / Math.min(5, p.length))]); } redo(); } }) : "",
     rides.length ? el("button", { type: "button", className: "link", textContent: "None", onclick: () => { for (const r of rides) shots[r.id].forEach(x => picks.delete(x)); redo(); } }) : ""));
-  const redo = () => all.replaceWith(photos());
+  const redo = () => { const top = all.querySelector(".shot-rides").scrollTop, next = photos(); all.replaceWith(next); next.querySelector(".shot-rides").scrollTop = top; };
   if (!rides.length) all.append(el("p", { className: "quiet", textContent: "The rides you've ticked have no photos in Immich." }));
   const list = el("div", { className: "shot-rides" });
   for (const r of rides) {
-    const p = shots[r.id], said = el("span", { className: "quiet" }), grid = el("div", { className: "grid" }), d = el("details", {}, el("summary", {}, r.name + "  ", said), grid);
+    const p = shots[r.id], said = el("span", { className: "quiet" }), grid = el("div", { className: "grid" }), every = el("button", { type: "button", className: "link", textContent: "All or none of these", onclick: () => { const on = p.some(x => !picks.has(x)); p.forEach(x => on ? picks.add(x) : picks.delete(x)); redo(); } }), d = el("details", {}, el("summary", {}, r.name + "  ", said), every, grid);
     d.dataset.ride = r.id;
     marks.push(() => { const n = p.filter(x => picks.has(x)).length; said.textContent = num(n) + " of " + num(p.length); return [n, p.length]; });
     const fill = () => { if (grid.children.length) return; p.forEach((x, k) => grid.append(el("label", {}, el("input", { type: "checkbox", checked: picks.has(x), onchange: e => { e.target.checked ? picks.add(x) : picks.delete(x); count(); } }), el("img", { src: "/api/photo/" + x + "/thumbnail", alt: "Photo " + (k + 1) + " from " + r.name, loading: "lazy" })))); };
@@ -45,7 +46,7 @@ function photos() {
     if (open_.has(String(r.id))) { d.open = true; fill(); }
     list.append(d);
   }
-  if (rides.length) all.append(list, el("p", { className: "quiet", textContent: "Photos taken where a ride is hidden are left out. The copies on the page don't say when or where they were taken, but check what the pictures themselves show, like house numbers and people who may not want to be on a public page." }));
+  if (rides.length) all.append(list, el("p", { className: "quiet", textContent: "Photos taken where a ride is hidden are left out. The copies on the page don't say when or where they were taken, but check what the pictures themselves show, like house numbers and people who may not want to be on a public page." }), size);
   count();
   return all;
 }
@@ -167,6 +168,6 @@ function watch() {
   timer = setTimeout(async () => {
     try { state = await t.api("/api/share?country=" + encodeURIComponent(country)); } catch { return box && watch(); }
     if (!box) return;
-    if (state.job && !state.job.over) watch(); else { draw(); if (box) box.querySelector("#said").scrollIntoView({ block: "nearest" }); }
+    if (state.job && !state.job.over) watch(); else { if (state.draft && !(state.job && state.job.error)) picks = null; draw(); if (box) box.querySelector("#said").scrollIntoView({ block: "nearest" }); }
   }, 1000);
 }

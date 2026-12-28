@@ -23,7 +23,7 @@ OWN = os.path.join(HOME, "files")
 MOST = 60_000_000      # bytes in one ride file
 OFTEN = 5              # this many starts and finishes in one spot make it a place to hide on every ride
 WIDE = 1000            # meters hidden around those places, at least
-PHOTOS = 500           # the most photos on one page
+PHOTOS = 5000          # the most photos on one page
 GAP = 400              # meters without a position: treated as a break, not a straight road
 STEP = 9               # meters between the places a ride is compared with the road network, about half the 18 it takes to be the same road
 ID = r"[a-z0-9\-]{1,40}-[\w\-]{12}"
@@ -510,11 +510,29 @@ def picture(data, folder, name):
     colors = im.info.get("icc_profile")
     clean = Image.new("RGB", im.size, "white")
     clean.paste(im.convert("RGB"))
-    for end, most, quality in (("", 1600, 84), ("s", 360, 78)):
+    for end, most, quality in (("", 1600, 80), ("s", 360, 75)):
         clean.thumbnail((most, most), Image.LANCZOS)
         clean.save(os.path.join(folder, "p", f"{name}{end}.jpg"), "JPEG", quality=quality, optimize=True, progressive=True, **({"icc_profile": colors} if colors else {}))
         size = size if end else clean.size
     return size
+
+
+def again(folder, draft, name):
+    """Uses a finished picture from the page as it was. True if it's still there."""
+    for page_ in ("draft", "live"):
+        try:
+            for end in ("", "s"):
+                old, new = (os.path.join(d, "p", f"{name}{end}.jpg") for d in (os.path.join(folder, page_), draft))
+                try:
+                    os.link(old, new)                                          # the same file in both places, so it takes no extra room
+                except FileNotFoundError:
+                    raise
+                except OSError:
+                    shutil.copyfile(old, new)
+            return True
+        except OSError:
+            continue
+    return False
 
 
 def find(country):
@@ -570,14 +588,26 @@ def build(country, ids, title, names, trim, ends, photos, fetch, job):
         total += dist; up += climb
     if not rides:
         raise ShareError("Nothing is left of those rides after hiding their starts and finishes. Hide a smaller distance or pick longer rides.")
+    made = os.path.join(folder, "photos.json")                                 # which finished picture is which photo, so an update doesn't make them all again
+    try:
+        with open(made) as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
     if shots:
         job.update(done=0, total=len(shots), photos=True)
 
         def one(shot):
             ride, photo, lat, lon, along = shot
-            name, size = secrets.token_hex(6), None                            # a new name each time, so nothing old is shown from a browser's memory
+            old = known.get(photo["id"])
+            if old and old[0] and old[0] == photo.get("edited") and again(folder, draft, old[1]):
+                name, size = old[1], old[2:]
+                job["done"] += 1
+                return ride, [name, round(lat, 5), round(lon, 5), round(along), *size]
+            name, size = secrets.token_hex(6), None
             try:
                 size = picture(fetch(photo["id"]), draft, name)
+                known[photo["id"]] = [photo.get("edited"), name, *size]
             except (OSError, ValueError, Image.DecompressionBombError) as e:
                 print("share: a photo didn't load:", type(e).__name__, flush=True)
             job["done"] += 1
@@ -590,6 +620,8 @@ def build(country, ids, title, names, trim, ends, photos, fetch, job):
             raise ShareError("None of the photos could be fetched from Immich. Check that it's running, then try again.")
         for r in rides:
             r["photos"].sort(key=lambda p: p[3])
+        with open(made, "w") as f:
+            json.dump(known, f)
     shown, asked = sum(len(r["photos"]) for r in rides), sum(len(v) for v in photos.values())
     same = {}
     for r in reversed(rides):                                                  # oldest first: Morning Ride 1, 2, 3

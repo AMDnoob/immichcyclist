@@ -90,7 +90,7 @@ def fetch_photos(token):
                 if e.get("model") == model and start <= when < end:
                     when += add
             base, ext = os.path.splitext(x["originalFileName"])
-            out.append({"id": x["id"], "when": when, "lat": e.get("latitude"), "lon": e.get("longitude"), "video": x["type"] == "VIDEO",
+            out.append({"id": x["id"], "when": when, "lat": e.get("latitude"), "lon": e.get("longitude"), "video": x["type"] == "VIDEO", "edited": x.get("updatedAt"),
                         "base": base.lower(), "raw": ext.lower() in RAW, "camera": e.get("model") or "",
                         "people": sorted({friends.tidy(q["name"]) for q in x.get("people") or [] if q.get("name") and not q.get("isHidden")})})
         page = int(a["nextPage"]) if a.get("nextPage") else None
@@ -765,7 +765,7 @@ class Handler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length") or 0)
         if urlsplit(self.path).path == "/api/share/file":
             return self.add_ride(size)
-        if not 0 <= size < 200000:
+        if not 0 <= size < 500000:
             self.close_connection = True
             return self.send({"error": "That's too big."}, 413)
         body = self.rfile.read(size)
