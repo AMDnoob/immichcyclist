@@ -115,6 +115,7 @@ const the = c => /^(United|Netherlands|Philippines|Czech|Dominican|Bahamas)/.tes
 function heading() {
   const h = $("#title h2"), p = $("#title p"), f = $("#facts");
   f.replaceChildren();
+  $("#make").hidden = !(ride ? ride.points.length > 1 || ride.line : where && where !== "Virtual rides" && visible().some(r => r.line));
   if (!ride) {
     const v = visible();
     const kind = show === "all" ? "Every ride" : "Rides with photos";
@@ -306,7 +307,7 @@ $("#play").onclick = () => {
 };
 
 addEventListener("keydown", e => {
-  if (/INPUT|VIDEO/.test(e.target.tagName) || !ride || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (/INPUT|VIDEO/.test(e.target.tagName) || $("#print") || !ride || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "ArrowRight" && ride.photos.length) { e.preventDefault(); stop(); at < 0 ? go(0) : move(1); }
   if (e.key === "ArrowLeft" && at >= 0) { e.preventDefault(); stop(); move(-1); }
   if (e.key === "Escape" && at >= 0) { stop(); location.replace("#ride/" + ride.id); }
@@ -322,12 +323,23 @@ function home() {
   map.invalidateSize({ animate: false }); fit(everyRide);
 }
 
+/* The 3D print page is its own file, loaded the first time it's opened. */
+let printPage = null;
+async function openPrint() {
+  stop();
+  const subject = ride ? { kind: "ride", ride } : { kind: "country", country: where, rides: visible(), show };
+  try { printPage ||= await import("/print.js"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
+  printPage.open(subject, { el, num, far, high, day, metric });
+}
+$("#make").onclick = openPrint;
+
 function route() {
+  if (printPage) printPage.close();
   const m = location.hash.match(/^#ride\/(\d+)(?:\/([0-9a-f-]+))?$/);
   if (m) openRide(+m[1], m[2] || null); else home();
 }
 
-function signIn() { $("#app").hidden = true; $("#login").hidden = false; $("#login input").focus(); }
+function signIn() { if (printPage) printPage.close(); $("#app").hidden = true; $("#login").hidden = false; $("#login input").focus(); }
 
 async function start() {
   try {

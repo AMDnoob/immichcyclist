@@ -65,7 +65,34 @@ button { cursor: pointer; }
 #facts div { display: flex; flex-direction: column-reverse; }
 #facts dt { font-size: 13.5px; color: var(--slate); }
 #facts dd { margin: 0; font-size: 21px; font-weight: 700; line-height: 1.1; }
+#sum { display: flex; gap: 14px 28px; align-items: center; flex-wrap: wrap; }
+#make { border: 0; background: var(--ink); color: var(--white); border-radius: 4px; padding: 9px 14px; font-weight: 650; white-space: nowrap; }
+#make:hover { background: #0c2136; }
 #back { display: none; }
+
+#print { position: fixed; inset: 0; z-index: 2000; background: var(--mist); display: grid; grid-template-columns: minmax(0, 1fr) 340px; }
+#view { position: relative; min-width: 0; min-height: 0; }
+#view canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+#view canvas:active { cursor: grabbing; }
+#view p { position: absolute; left: 24px; bottom: 16px; margin: 0; color: var(--slate); max-width: calc(100% - 48px); }
+#state { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; font-weight: 650; pointer-events: none; }
+#print form { background: var(--white); border-left: 1px solid var(--line); padding: 20px 22px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
+#print h2 { margin: 0; font-size: 23px; font-weight: 850; letter-spacing: -.01em; line-height: 1.2; }
+#print fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+#print legend, #print .name { font-weight: 650; padding: 0; margin-bottom: 6px; display: block; }
+#print label { display: block; }
+#print input[type=text] { width: 100%; padding: 9px 10px; border: 1.5px solid var(--line); border-radius: 4px; font-size: 16px; }
+#print input[type=range] { width: 100%; accent-color: var(--route); margin: 4px 0 0; }
+#print input[type=radio], #print input[type=checkbox] { accent-color: var(--route); width: 17px; height: 17px; margin: 0; flex: none; }
+#print .pick { display: flex; gap: 9px; align-items: center; padding: 5px 0; }
+#print .row { display: flex; justify-content: space-between; align-items: baseline; }
+#print .slot { display: grid; grid-template-columns: 34px 1fr auto; gap: 10px; align-items: center; padding: 4px 0; }
+#print .slot input { width: 34px; height: 28px; padding: 0; border: 1.5px solid var(--line); border-radius: 4px; background: none; }
+#print .get { display: grid; gap: 8px; margin-top: auto; }
+#print .second { border: 1.5px solid var(--ink); background: none; border-radius: 4px; padding: 10px 16px; font-weight: 650; }
+#print .second:hover { background: var(--mist); }
+#print .second:disabled { opacity: .6; cursor: default; }
+#print .small { font-size: 13.5px; color: var(--slate); margin: 0; }
 
 #stage { position: relative; min-height: 0; background: #d5dfe5; overflow: hidden; }
 #map { position: absolute; inset: 0; background: #d5dfe5; font: inherit; z-index: 0; }
@@ -116,6 +143,9 @@ button { cursor: pointer; }
   #back { display: inline-block; }
   #title { padding: 10px 16px; }
   #title h2 { font-size: 21px; }
+  #print { grid-template-columns: minmax(0, 1fr); grid-template-rows: 44vh minmax(0, 1fr); }
+  #print form { border-left: 0; border-top: 1px solid var(--line); padding: 16px; }
+  #view p { left: 14px; bottom: 8px; font-size: 13.5px; }
   #facts { gap: 20px; } #facts dd { font-size: 17px; }
   #profile { padding: 6px 14px 6px; }
   #plot { height: 176px; }
@@ -158,7 +188,7 @@ button { cursor: pointer; }
   <main id="main">
     <div id="title">
       <div><button class="link" id="back">All rides</button><h2></h2><p></p></div>
-      <dl id="facts"></dl>
+      <div id="sum"><dl id="facts"></dl><button id="make" hidden>Make a 3D print</button></div>
     </div>
     <div id="stage">
       <div id="map"></div>

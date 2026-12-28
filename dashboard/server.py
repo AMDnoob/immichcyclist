@@ -7,7 +7,9 @@ import bisect, gzip, json, math, os, re, threading, time
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote
 import requests
+import prints
 
 IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").rstrip("/") + "/api"
 STATE = os.environ.get("STATE_DIR", "/state")
@@ -128,9 +130,9 @@ def all_photos(token):
         return photos["list"]
 
 
-def shapes():
-    """Country outlines (Natural Earth, 1:50m, as TopoJSON): [(name, box, rings)]"""
-    with open(os.path.join(WEB, "countries.json")) as f:
+def shapes(name="countries.json"):
+    """Country outlines (Natural Earth, as TopoJSON): [(name, box, rings)]"""
+    with open(os.path.join(WEB, name)) as f:
         topo = json.load(f)
     (sx, sy), (tx, ty) = topo["transform"]["scale"], topo["transform"]["translate"]
     arcs = []
@@ -286,6 +288,82 @@ def ride_detail(token, id):
             "climb": r.get("climb", 0), "moving": r.get("moving", 0), "line": r.get("line", ""), "points": points, "photos": shown}
 
 
+printing = threading.Lock()
+detailed = []            # the finer outlines, loaded for the first print
+
+
+def full_routes(rides):
+    """Routes for a print: every point for a few rides, Strava's shorter version for many."""
+    out = []
+    for r in rides:
+        p = (load_track(r["id"]) or {}).get("p") if len(rides) <= 60 else None
+        p = p or decode(r.get("line") or "", 100000)
+        if len(p) > 1:
+            out.append(p[::max(1, len(p) // 4000)] + [p[-1]])
+    return out
+
+
+def make_print(token, want):
+    """Builds a print from the page's choices. Returns (file, content type, name)."""
+    size = min(260.0, max(80.0, float(want.get("size", 180))))
+    hills = min(2.5, max(.4, float(want.get("hills", 1))))
+    kind, form = want.get("kind"), want.get("form")
+    if form not in ("preview", "3mf", "stl"):
+        raise ValueError
+    title, detail, fine = prints.clean(want.get("title", ""), 90), prints.clean(want.get("detail", ""), 90), form != "preview"
+    with lock:
+        if not detailed:
+            detailed.extend(shapes("countries-10m.json"))
+    if kind == "ride":
+        d = ride_detail(token, int(want["id"]))
+        if not d:
+            raise prints.PrintError("That ride isn't here anymore.")
+        spots = d["photos"] if want.get("photos") else []
+        if want.get("style") == "profile":
+            parts, info = prints.profile([p[:2] for p in d["points"]], [p["d"] for p in spots if p["d"] is not None], title, detail, size, hills, fine)
+        else:
+            tracks = full_routes([d])
+            lats, lons = [p[0] for t in tracks for p in t] or [0], [p[1] for t in tracks for p in t] or [0]
+            near = [rings for _, b, rings in detailed if b[0] < max(lons) + 1 and b[2] > min(lons) - 1 and b[1] < max(lats) + 1 and b[3] > min(lats) - 1]
+            parts, info = prints.relief(tracks, [(p["lat"], p["lon"]) for p in spots if p["lat"] is not None], title, detail, size, hills, fine, None, near)
+    elif kind == "country":
+        where = str(want["country"])
+        ids = {r["id"] for r in ride_list(token) if r["photos"]} if want.get("show") == "photos" else None
+        rides = [r for r in rides_sorted() if places.get(r["id"]) == where and not r.get("type", "").startswith("Virtual") and (ids is None or r["id"] in ids)]
+        tracks = full_routes(rides)
+        if not tracks:
+            raise prints.PrintError("There are no routes to print here.")
+        outline = near = None
+        if want.get("area") == "whole":
+            outline = prints.main_land([rings for name, _, rings in detailed if name == where], tracks)
+        else:
+            tracks = prints.busiest(tracks)
+        spots = []
+        if want.get("photos"):
+            wanted = {r["id"] for r in rides}
+            first, last = min(r["start"] for r in rides), max(r["end"] for r in rides)
+            spans = sorted((r["start"], r["end"]) for r in rides if r["id"] in wanted)
+            starts = [a for a, _ in spans]
+            for p in all_photos(token):
+                if p["lat"] is None or not first <= p["when"] <= last:
+                    continue
+                k = bisect.bisect_right(starts, p["when"]) - 1
+                if k >= 0 and p["when"] <= spans[k][1]:
+                    spots.append((p["lat"], p["lon"]))
+        lats, lons = [p[0] for t in tracks for p in t], [p[1] for t in tracks for p in t]
+        near = [rings for _, b, rings in detailed if b[0] < max(lons) + 1 and b[2] > min(lons) - 1 and b[1] < max(lats) + 1 and b[3] > min(lats) - 1]
+        parts, info = prints.relief(tracks, spots, title, detail, size, hills, fine, outline, near)
+        info["rides"] = len(tracks)
+    else:
+        raise ValueError
+    name = re.sub(r"[^\w\- ]+", "", title or "ride").strip()[:60] or "ride"
+    if form == "preview":
+        return prints.as_preview(parts, info), "application/octet-stream", name
+    if form == "stl":
+        return prints.as_stl(parts), "model/stl", name + ".stl"
+    return prints.as_3mf(parts, name), "model/3mf", name + ".3mf"
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -332,6 +410,8 @@ class Handler(BaseHTTPRequestHandler):
                 except requests.RequestException:
                     pass
             return self.send({}, extra=[("Set-Cookie", "immichcyclist=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
+        if self.path == "/api/print":
+            return self.make(body)
         if self.path != "/api/login" or "application/json" not in self.headers.get("Content-Type", ""):
             return self.send({"error": "not found"}, 404)
         try:
@@ -357,6 +437,29 @@ class Handler(BaseHTTPRequestHandler):
         if not allowed(token):
             return self.send({"error": "This account isn't the one these rides belong to."}, 403)
         self.send({}, extra=[("Set-Cookie", f"immichcyclist={token}; Path=/; Max-Age=7776000; HttpOnly; SameSite=Strict{self.secure()}")])
+
+    def make(self, body):
+        token = self.token()
+        try:
+            if "application/json" not in self.headers.get("Content-Type", ""):
+                return self.send({"error": "not found"}, 404)
+            if not allowed(token):
+                return self.send({"error": "sign in"}, 401)
+            if not printing.acquire(timeout=90):
+                return self.send({"error": "Another print is being made. Try again in a minute."}, 503)
+            try:
+                data, kind, name = make_print(token, json.loads(body))
+            finally:
+                printing.release()
+            self.send(data, kind=kind, extra=[("Content-Disposition", "attachment; filename*=UTF-8''" + quote(name)), ("Cache-Control", "no-store")])
+        except prints.PrintError as e:
+            self.send({"error": str(e)}, 422)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.send({"error": "Those print settings don't work. Close this and try again."}, 400)
+        except requests.RequestException:
+            self.send({"error": "Immich isn't answering. Check that it's running."}, 502)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def secure(self):
         return "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
