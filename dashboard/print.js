@@ -2,8 +2,13 @@
 import * as THREE from "/three/three.module.js";
 
 let box = null, scene, camera, renderer, model, tools, subject, latest = 0, wait, turn = { a: -.5, b: .85, far: 330 }, setup = {};
-let tints = { 1: "#2f5f8a", 2: "#84a35c", 3: "#e2622a", 4: "#ffffff" };
-try { tints = { ...tints, ...JSON.parse(localStorage.getItem("tints") || "{}") }; } catch {}
+// Filaments by slot for each kind of print. Slots 5 to 7 are the glued-in pieces, which have a file of their own.
+const glue = { 5: "#e2622a", 6: "#2b2b2b", 7: "#f1eee6" }, sets = {
+  plain: { 1: "#2f5f8a", 2: "#84a35c", 3: "#e2622a", 4: "#ffffff" },
+  land: { 1: "#5f8f4a", 2: "#c8a877", 3: "#7a5743", 4: "#f1eee6", ...glue },
+  sea: { 1: "#2f5f8a", 2: "#5f8f4a", 3: "#c8a877", 4: "#f1eee6", ...glue } };
+try { const old = JSON.parse(localStorage.getItem("tint-sets") || "{}"); for (const k in sets) Object.assign(sets[k], old[k]); } catch {}
+let tints = sets.land;
 
 export function close() {
   if (!box) return;
@@ -52,6 +57,10 @@ export function open(what, helpers) {
       size("hill", "Tallest hill", 1, 150, null), size("base", "Plate under the land", 1.2, 20, null),
       el("p", { className: "small", id: "auto" })),
     group("plaque", size("pwidth", "Width", 60, 600, 180), size("height", "Height", 35, 400, null), size("thick", "Thickness", 3, 60, 11))));
+  form.append(el("fieldset", { className: "map" }, el("legend", { textContent: "Color" }),
+    pick("color", "glue", "Four-color terrain, with the route and title as pieces to glue in", true),
+    pick("color", "plain", "One-color terrain, with the route and title printed in", false),
+    setup.project ? el("label", { className: "pick", id: "smooth" }, el("input", { type: "checkbox", name: "smooth", checked: true }), "Fine 0.12 mm layers: smoother hills, slower print") : ""));
   if (setup.bed && !setup.project) form.append(el("fieldset", {}, el("legend", { textContent: "Your printer bed" }),
     size("bedx", "Width", 100, 1000, saved("bedx", setup.bed[0])), size("bedy", "Depth", 100, 1000, saved("bedy", setup.bed[1]))));
   if (subject.kind === "country" || r.photos.length) form.append(el("label", { className: "pick" }, el("input", { type: "checkbox", name: "photos", checked: subject.kind === "ride" }), "Mark where you took photos"));
@@ -100,6 +109,7 @@ function show() {
   f.querySelector(".plaque").hidden = !flat;
   f.querySelector(".tiles").hidden = !tiles;
   f.querySelector(".tiles .mm span").textContent = f.elements.layout.value === "square" ? "Tile width, at most" : "Tile width, flat to flat";
+  const s = f.querySelector("#smooth"); if (s) s.hidden = f.elements.color.value !== "glue";
   f.elements.long.disabled = !!(f.elements.width.value || f.elements.depth.value);
 }
 
@@ -108,7 +118,7 @@ function choices(form_) {
   return { kind: subject.kind, id: subject.ride && subject.ride.id, country: subject.country, show: subject.show, style: v.style, area: v.area,
     title: v.title, detail: v.detail, photos: !!v.photos, form: form_, layout: v.layout, tile: v.tile, keys: !!v.keys, long: v.long,
     width: flat ? v.pwidth : v.width, depth: v.depth, hill: v.hill, base: v.base, height: v.height, thick: v.thick, bedx: v.bedx, bedy: v.bedy,
-    colors: [1, 2, 3, 4].map(k => tints[k]) };
+    color: v.color, smooth: !!v.smooth, colors: [1, 2, 3, 4, 5, 6, 7].map(k => tints[k] || "#ffffff") };
 }
 
 async function ask(form_) {
@@ -127,6 +137,7 @@ async function preview() {
   if (mine !== latest || !box) return;
   state.textContent = "";
   const n = new DataView(data).getUint32(0, true), head = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, n)));
+  tints = sets[!head.glue ? "plain" : head.sea ? "sea" : "land"];
   const before = model ? model.userData.key : null;
   clear();
   model = new THREE.Group();
@@ -147,10 +158,11 @@ async function preview() {
   if (before !== model.userData.key) turn = stands ? { a: -.35, b: .18, far: 0 } : { a: -.45, b: .8, far: 0 };
   for (const [text, x, y, z_] of head.labels) model.add(tag(text, x - left - w / 2, y - front - h / 2, z_ + 4, head));
   scene.add(model);
-  slots(head.parts);
+  slots(head.parts, head.glue);
   const inch = () => tools.metric ? "" : " (" + [w, h].map(x => (x / 25.4).toFixed(1)).join(" x ") + " in)";
   let text = `${mm(w)} x ${mm(h)} mm${inch()}${head.tiles ? " put together" : ""}, ${mm(z)} mm ${stands ? "deep. Prints lying flat, then stands on its long edge." : "tall."}`;
-  if (head.tiles) text += ` ${head.tiles} tiles` + (head.plates ? ` on ${head.plates === 1 ? "one plate" : head.plates + " plates"}${head.keys ? ", keys and name plate included" : ""}.` : ".");
+  if (head.tiles) text += ` ${head.tiles} tiles` + (head.plates ? ` on ${head.plates === 1 ? "one plate" : head.plates + " plates"}${head.glue || head.keys ? ", counting the extra pieces" : ""}.` : ".");
+  else if (head.glue && head.plates) text += ` Prints on ${head.plates} ${head.plates === 1 ? "plate" : "plates"}.`;
   if (head.stretch) text += head.stretch > 1.15 ? ` Hills are ${head.stretch} times taller than life, so you can feel them.` : " Hills are close to true height.";
   if (head.rides && choices().area === "rides") text += ` Shows ${tools.num(head.rides)} of your rides.`;
   if (w / Math.max(1, choices().title.length) < 4) text += " A shorter title would print bigger and clearer.";
@@ -180,22 +192,26 @@ function tag(text, x, y, z, head) {
   return at;
 }
 
-function slots(parts) {
+function slots(parts, glued) {
   const { el } = tools, f = box.querySelector("#slots"), by = new Map();
   for (const p of parts) if (!(by.get(p.slot) || []).includes(p.name)) by.set(p.slot, [...(by.get(p.slot) || []), p.name]);
-  f.replaceChildren(el("legend", { textContent: "Filament" }), ...[...by].sort().map(([slot, names]) => el("label", { className: "slot" },
-    el("input", { type: "color", value: tints[slot], oninput: e => { tints[slot] = e.target.value; try { localStorage.setItem("tints", JSON.stringify(tints)); } catch {} for (const m of model ? model.children : []) if (m.userData.slot === slot) m.material.color.set(tints[slot]); draw(); } }),
-    names.join(", ").replace(/, ([A-Z])/g, (_, c) => ", " + c.toLowerCase()), el("span", { className: "quiet", textContent: "Slot " + slot }))));
+  const row = ([slot, names]) => el("label", { className: "slot" },
+    el("input", { type: "color", value: tints[slot], oninput: e => { tints[slot] = e.target.value; try { localStorage.setItem("tint-sets", JSON.stringify(sets)); } catch {} for (const m of model ? model.children : []) if (m.userData.slot === slot) m.material.color.set(tints[slot]); draw(); } }),
+    names.join(", ").replace(/, ([A-Z])/g, (_, c) => ", " + c.toLowerCase()), el("span", { className: "quiet", textContent: "Slot " + (slot > 4 ? slot - 4 : slot) }));
+  const all = [...by].sort((a, b) => a[0] - b[0]), extra = all.filter(x => x[0] > 4);
+  f.replaceChildren(el("legend", { textContent: glued ? "Filament for the terrain" : "Filament" }), ...all.filter(x => x[0] <= 4).map(row),
+    ...(extra.length ? [el("span", { className: "name also", textContent: "Filament for the pieces to glue in" }), ...extra.map(row)] : []));
 }
 
 async function save(form_) {
-  const buttons = box.querySelectorAll(".get button"), tiles = choices().layout !== "one" && choices().style !== "profile";
+  const buttons = box.querySelectorAll(".get button"), split = choices().color === "glue" && choices().style !== "profile", tiles = choices().layout !== "one" && choices().style !== "profile";
   buttons.forEach(b => { b.disabled = true; }); note(tiles ? "Making every tile in full detail. This can take a few minutes." : "Making the full-detail file. This can take a minute.");
   try {
     const r = await ask(form_), name = decodeURIComponent((r.headers.get("Content-Disposition") || "").split("''")[1] || "ride." + form_);
     const url = URL.createObjectURL(await r.blob()), a = tools.el("a", { href: url, download: name });
     document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
-    if (box) note(form_ === "stl" ? (tiles ? "Downloaded: a ZIP with one STL for each tile." : "Downloaded.") : name.endsWith(".zip") ? "Downloaded: a ZIP with one 3MF for each plate. Colors are already set to their slot numbers."
+    if (box) note(form_ === "stl" ? (name.endsWith(".zip") ? "Downloaded: a ZIP with one STL for each piece." : "Downloaded.") : split && name.endsWith(".zip") ? "Downloaded: a ZIP with the terrain in one 3MF" + (setup.project ? "" : " or more") + " and the pieces to glue in separately. Open them one at a time, since they use different filaments."
+      : name.endsWith(".zip") ? "Downloaded: a ZIP with one 3MF for each plate. Colors are already set to their slot numbers."
       : "Downloaded. Open it in your slicer" + (setup.project ? " as a project" : "") + ": each color is already set to its slot number.");
   } catch (e) { if (box) note(e.message); }
   if (box) buttons.forEach(b => { b.disabled = false; });
@@ -212,7 +228,7 @@ function draw() {
   const v = box.querySelector("#view"), w = v.clientWidth, h = v.clientHeight;
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.setSize(w, h, false);
   camera.aspect = w / h;
-  const fit = (model ? model.userData.span : 250) / 2 / Math.sin(16 * Math.PI / 180) / Math.min(1, camera.aspect) * .92, d = turn.far || fit;
+  const fit = (model ? model.userData.span : 250) / 2 / Math.sin(16 * Math.PI / 180) / Math.min(1, camera.aspect), d = turn.far || fit;
   camera.position.set(Math.sin(turn.a) * Math.cos(turn.b) * d, Math.sin(turn.b) * d, Math.cos(turn.a) * Math.cos(turn.b) * d);
   camera.lookAt(0, 0, 0); camera.updateProjectionMatrix();
   camera.userData.d = d;

@@ -4,7 +4,7 @@ A dashboard that pulls your rides from Strava and shows them on a map with the m
 
 - **Stage profiles.** Each ride gets an elevation profile with your photos pinned where you took them. Move along it to follow the ride, or play the photos in order.
 - **All your rides on one map**, with search and grouping by year or country.
-- **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Downloads are 3MF files with four colors, or one-color STL files.
+- **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Terrain comes in four colors, with the route and a title plaque to glue in. Downloads are 3MF files with the colors set, or one-color STL files.
 - **Public country pages.** Share a country's rides with a link. Other riders can download routes as GPX, take just a part, or plan a new route on the roads you've ridden.
 - **Locations for camera photos.** Photos without GPS get one from your position on the ride at that moment. Photos that already have a location are never changed.
 
@@ -44,6 +44,10 @@ For rides that aren't on Strava, put `.gpx` files in `state/gpx`. To correct a c
 ## 3D prints
 
 Open a ride, or pick a country, and choose **Make a 3D print**. The 3MF file keeps each color as its own part, set to filament slots 1 to 4: base, land, route, and lettering with photo spots. It opens that way in Orca Slicer, Bambu Studio and Snapmaker Orca. Other slicers may ask you to pick a filament for each part.
+
+**Terrain in four colors.** By default the land is printed in four colors by height, and the route and title are separate pieces to glue in. The download is a ZIP with two 3MF files, one for the terrain and one for the pieces, because they use different filaments. Each color change is level, so a print swaps filament only a few times and needs no prime tower. The route drops into a flat-bottomed slot with 0.2 mm of room on each side, and the title plaque sits in a shallow pocket. You can also print the route and title in one go, on one-color terrain.
+
+Ridges and valleys are sharpened a little so they show at print size. To change how much, edit `CRISP` in `dashboard/prints.py`.
 
 **Sizes.** Set the longest side, or an exact width and depth, plus the height of the tallest hill and the plate under it. Empty boxes are worked out for you.
 

@@ -329,14 +329,16 @@ def make_print(token, want):
     printer = prints.settings(os.path.join(STATE, "printer.3mf"))
     bed = printer[2] if printer else (number("bedx", 100, 1000, BED[0]), number("bedy", 100, 1000, BED[1]))
     colors = want.get("colors")
-    colors = colors if isinstance(colors, list) and len(colors) == 4 and all(re.fullmatch(r"#[0-9a-fA-F]{6}", str(c)) for c in colors) else None
+    colors = colors if isinstance(colors, list) and len(colors) == 7 and all(re.fullmatch(r"#[0-9a-fA-F]{6}", str(c)) for c in colors) else None
+    glue = want.get("color") == "glue" and want.get("style") != "profile"      # four-color terrain, with the route and title made to glue in
+    layer = "0.12" if glue and want.get("smooth") else None
     if form not in ("preview", "3mf", "stl"):
         raise ValueError
     title, detail, fine = prints.clean(want.get("title", ""), 90), prints.clean(want.get("detail", ""), 90), form != "preview"
     with lock:
         if not detailed:
             detailed.extend(shapes("countries-10m.json"))
-    extra = (0, 0) if cut else (2 * prints.FRAME, 2 * prints.FRAME + (17 if title or detail else 0))
+    extra = (0, 0) if cut else (2 * prints.FRAME, 2 * prints.FRAME + ((prints.STRIP if glue else 17) if title or detail else 0))
     scene = None
     if kind == "ride":
         d = ride_detail(token, int(want["id"]))
@@ -381,15 +383,18 @@ def make_print(token, want):
         raise ValueError
     if scene:
         if cut:
-            pieces, info = prints.tiled(scene, cut, tile, keys, title, detail, fine, bed)
+            pieces, info = prints.tiled(scene, cut, tile, keys, title, detail, fine, bed, glue)
         else:
-            pieces, info = prints.one_piece(scene, title, detail, fine), {}
-        info.update(hill=round(scene.hill, 1), stretch=scene.stretch, base=base, rides=len(tracks))
+            pieces, info = (prints.glued if glue else prints.one_piece)(scene, title, detail, fine), {}
+        info.update(hill=round(scene.hill, 1), stretch=scene.stretch, base=base, rides=len(tracks), sea=scene.sea)
+    info["glue"] = glue
+    groups = [[p for p in pieces if bool(p.get("glue")) == g] for g in (False, True)]
+    groups, tower = [g for g in groups if g], 0 if glue else prints.TOWER     # level color changes don't need a prime tower
     name = re.sub(r"[^\w\- ]+", "", title or "ride").strip()[:60] or "ride"
     if form == "preview":
         try:
-            plates = prints.pack(pieces, bed)
-            info.update(plates=len(plates), tower=all(t for _, t in plates))
+            plates = [p for g in groups for p in prints.pack(g, bed, tower)]
+            info.update(plates=len(plates), tower=glue or all(t for _, t in plates))
         except prints.PrintError as e:
             info["problem"] = str(e)
         return prints.as_preview(pieces, info), "application/octet-stream", name
@@ -397,10 +402,21 @@ def make_print(token, want):
         if len(pieces) == 1:
             return prints.as_stl(pieces[0]["parts"]), "model/stl", name + ".stl"
         return prints.bundle([(f"{p['name']}.stl", prints.as_stl(p["parts"])) for p in pieces]), "application/zip", name + " STL.zip"
-    plates = prints.pack(pieces, bed)
-    if printer or len(plates) == 1:
-        return prints.as_3mf(plates, name, bed, printer, colors), "model/3mf", name + ".3mf"
-    return prints.bundle([(f"{name}, plate {k + 1} of {len(plates)}.3mf", prints.as_3mf([p], name, bed)) for k, p in enumerate(plates)]), "application/zip", name + " plates.zip"
+    files = []
+    for g in groups:
+        glued = bool(g[0].get("glue"))
+        label = name + (", route and title" if glued else ", terrain" if len(groups) > 1 else "")
+        if glued:                                                              # these print with their own filaments, from slot 1
+            g = [{**p, "parts": [(a, b - 4, c) for a, b, c in p["parts"]]} for p in g]
+        tints = colors and (colors[4:7] + ["#9b9ea0"] if glued else colors[:4])
+        plates = prints.pack(g, bed, tower)
+        if printer or len(plates) == 1:
+            files.append((label + ".3mf", prints.as_3mf(plates, label, bed, printer, tints, layer)))
+        else:
+            files += [(f"{label}, plate {k + 1} of {len(plates)}.3mf", prints.as_3mf([p], label, bed)) for k, p in enumerate(plates)]
+    if len(files) == 1:
+        return files[0][1], "model/3mf", files[0][0]
+    return prints.bundle(files), "application/zip", name + " 3MF.zip"
 
 
 def ride_starts():
