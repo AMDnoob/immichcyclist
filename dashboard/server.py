@@ -403,6 +403,28 @@ def make_print(token, want):
     return prints.bundle([(f"{name}, plate {k + 1} of {len(plates)}.3mf", prints.as_3mf([p], name, bed)) for k, p in enumerate(plates)]), "application/zip", name + " plates.zip"
 
 
+def ride_starts():
+    """When and where each ride began, for telling which ride a file is."""
+    out = []
+    for r in rides_sorted():
+        p = decode(r.get("line") or "", 100000)
+        if p:
+            out.append((r["id"], r["start"], r["end"], p[0]))
+    return out
+
+
+def watch_inbox():
+    while True:
+        try:
+            if os.path.isdir(os.path.join(shares.HOME, "inbox")):
+                n = shares.empty_inbox(ride_starts())
+                if n:
+                    print(f"added {n} ride files for sharing", flush=True)
+        except Exception as e:
+            print("inbox:", type(e).__name__, e, flush=True)
+        time.sleep(20)
+
+
 def share_status(country):
     """Everything the sharing window needs to know about a country."""
     files, listed = shares.exported(), []
@@ -618,13 +640,8 @@ class Handler(BaseHTTPRequestHandler):
             if not 0 < size <= shares.MOST:
                 return self.send({"error": "That file is too big to be a ride."}, 413)
             data = self.rfile.read(size)
-            rides = []
-            for r in rides_sorted():
-                p = decode(r.get("line") or "", 100000)
-                if p:
-                    rides.append((r["id"], r["start"], r["end"], p[0]))
             name = parse_qs(urlsplit(self.path).query).get("name", ["ride"])[0]
-            id = shares.add_file(data, name, rides)
+            id = shares.add_file(data, name, ride_starts())
             self.send({"id": id, "country": places.get(id)})
         except shares.ShareError as e:
             self.send({"error": str(e)}, 422)
@@ -746,4 +763,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     print(f"immichcyclist is running on port {PORT}", flush=True)
     threading.Thread(target=place_rides, daemon=True).start()
+    threading.Thread(target=watch_inbox, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

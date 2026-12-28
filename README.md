@@ -57,7 +57,9 @@ Making a print of an area downloads its terrain from a public AWS data set, so t
 
 Strava's API rules only let an app show your data to you. So public pages are made from files you download from Strava yourself, never from the API.
 
-In the dashboard, pick a country and choose **Share this country**. The window lists your rides there with a download link for each. Download the ones you want, drop the files into the window, then choose rides, open the preview and publish.
+In the dashboard, pick a country and choose **Share this country**. The window lists your rides there with a download link for each. Download the ones you want, drop the files into the window, then choose rides, open the preview and publish. Files from your bike computer or another app work too, if they have times in them.
+
+You can also put ride files in `shares/inbox`. The dashboard adds the ones that match your rides and moves the rest to `not matched`.
 
 To add every ride at once instead:
 

@@ -160,10 +160,11 @@ def add_file(data, filename, rides):
     first, last, best = min(times), max(times), None
     for id, start, end, at in rides:
         shared = min(last, end) - max(first, start)
-        if shared > .8 * min(last - first, end - start) and away(p, at).min() < 2000 and (best is None or shared > best[0]):
+        whole = shared > .8 * (end - start) and last - first < 2 * (end - start) + 600      # not a video clip or a few minutes of it
+        if whole and away(p, at).min() < 2000 and (best is None or shared > best[0]):
             best = shared, id
     if not best:
-        raise ShareError("That file doesn't match any of your rides.")
+        raise ShareError("That file doesn't match a whole ride of yours.")
     title = re.search(r"<trk>\s*<name>(.*?)</name>", data[:20000].decode("utf8", "ignore"), re.S) if data[8:12] != b".FIT" else None
     title = html.unescape(re.sub(r"^\s*<!\[CDATA\[(.*)\]\]>\s*$", r"\1", title[1], flags=re.S)) if title else re.sub(r"(\s*\(\d+\))?(\.(gpx|fit|tcx|gz))+$", "", filename, flags=re.I).replace("_", " ")
     with lock:
@@ -176,6 +177,28 @@ def add_file(data, filename, rides):
             json.dump(names, f)
         os.replace(os.path.join(OWN, "names.json.new"), os.path.join(OWN, "names.json"))
     return best[1]
+
+
+def empty_inbox(rides):
+    """Adds ride files left in shares/inbox. Files that aren't one of your rides are set aside, not deleted."""
+    top, aside, added = os.path.join(HOME, "inbox"), os.path.join(HOME, "inbox", "not matched"), 0
+    for folder, inner, names in os.walk(top):
+        inner[:] = [d for d in inner if d[0] != "." and os.path.join(folder, d) != aside]
+        for name in names:
+            if not re.search(r"\.(gpx|fit|tcx)(\.gz)?$", name, re.I) or name[0] == ".":
+                continue
+            path = os.path.join(folder, name)
+            try:
+                with open(path, "rb") as f:
+                    add_file(f.read(MOST + 1), name, rides)
+                added += 1
+                os.remove(path)
+            except (ShareError, OSError, EOFError, ValueError):
+                os.makedirs(aside, exist_ok=True)
+                os.replace(path, os.path.join(aside, name))
+        if folder != top and not os.listdir(folder):
+            os.rmdir(folder)
+    return added
 
 
 listing = {"key": None, "rides": {}}
@@ -509,6 +532,12 @@ def build(country, ids, title, names, trim, ends, job):
         total += dist; up += climb
     if not rides:
         raise ShareError("Nothing is left of those rides after hiding their starts and finishes. Hide a smaller distance or pick longer rides.")
+    same = {}
+    for r in reversed(rides):                                                  # oldest first: Morning Ride 1, 2, 3
+        same.setdefault(r["name"], []).append(r)
+    for group in same.values():
+        for k, r in enumerate(group if len(group) > 1 else []):
+            r["name"] = f"{r['name']} {k + 1}"
     job["roads"] = True
     write(draft, "roads.json", roads(everything))
     write(draft, "index.json", {"title": title, "country": country, "rides": rides, "dist": round(total), "climb": round(up), "gaps": bool(touched)})
