@@ -5,6 +5,7 @@ can print it as is. Terrain heights come from the Terrain Tiles open data set on
 """
 import io, json, math, os, re, struct, unicodedata, zipfile
 from concurrent.futures import ThreadPoolExecutor
+import manifold3d as m3
 import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFont
@@ -16,6 +17,7 @@ FONT_CJK = os.environ.get("FONT_CJK", "/usr/share/fonts/truetype/droid/DroidSans
 BASE = 2.4            # mm: the plate under everything
 FLOOR = 1.4           # mm: the lowest land above the plate
 RAISE = 1.0           # mm: how far routes and letters stand out
+FRAME = 2.0           # mm: plate showing around a one-piece map
 R = 6371008.8
 
 
@@ -63,9 +65,9 @@ def tile(z, x, y):
     return a[..., 0] * 256 + a[..., 1] + a[..., 2] / 256 - 32768
 
 
-def heights(lat, lon, spacing):
-    """Meters above sea level at each point. spacing: distance between points on the ground, in meters."""
-    mid = math.radians(float(np.clip(np.mean(lat), -80, 80)))
+def heights(lat, lon, spacing, middle):
+    """Meters above sea level at each point. spacing: meters between points. middle: the map's latitude, so every tile of it uses the same data."""
+    mid = math.radians(float(np.clip(middle, -80, 80)))
     z = int(np.clip(math.ceil(math.log2(156543 * math.cos(mid) / spacing)), 1, 14))
     lon = np.where(lon - np.median(lon) > 180, lon - 360, np.where(lon - np.median(lon) < -180, lon + 360, lon))
     s = np.sin(np.radians(np.clip(lat, -85, 85)))
@@ -293,70 +295,285 @@ def busiest(tracks):
     return [t for t, n in zip(tracks, best) if n]
 
 
-def relief(tracks, spots, title, detail, size, hills, fine, outline=None, world=()):
-    """tracks: [[(lat, lon)]]. outline: polygons to cut the land to, or None for everything in the frame."""
-    if not tracks:
-        raise PrintError("There are no routes to print here yet.")
-    if outline:
-        every = np.array([(lat, lon) for rings in outline for lon, lat in rings[0]])
-    else:
-        every = np.array([p for t in tracks for p in t])
-    lon0 = np.median(every[:, 1])
-    lons = (every[:, 1] - lon0 + 180) % 360 - 180 + lon0
-    proj = Projection((every[:, 0].min() + every[:, 0].max()) / 2, (lons.min() + lons.max()) / 2)
-    x, y = proj.to_xy(every[:, 0], every[:, 1])
-    w, h = max(np.ptp(x), 400), max(np.ptp(y), 400)
-    pad = max(w, h) * (.05 if outline else .1)
-    w, h = max(w + 2 * pad, (h + 2 * pad) * .62), max(h + 2 * pad, (w + 2 * pad) * .5)
-    x0, y0 = (x.min() + x.max() - w) / 2, (y.min() + y.max() - h) / 2
-    scale = size / max(w, h)                                                    # mm per meter on the ground
-    cell = max(.4, size / 500) if fine else size / 190
-    nx, ny = max(20, round(w * scale / cell)), max(20, round(h * scale / cell))
-    step = cell / scale
-    gx, gy = np.meshgrid(x0 + np.arange(nx + 1) * step, y0 + np.arange(ny + 1) * step)
-    ground = blur(heights(*proj.to_latlon(gx, gy), step))
-    middle = (ground[:-1, :-1] + ground[1:, :-1] + ground[:-1, 1:] + ground[1:, 1:]) / 4
-    if outline:
-        land = rasterize(outline, proj, x0, y0, step, (ny, nx))
-    else:
-        inside = rasterize(world, proj, x0, y0, step, (ny, nx)) if len(world) else np.ones((ny, nx), bool)
-        for _ in range(min(60, int(2500 / step) + 1)):                         # stay clear of the simplified coastline
-            p = np.pad(inside, 1, constant_values=True)
-            inside = p[1:-1, 1:-1] & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
-        land = (middle > .5) | inside
-    cells = lambda t: np.stack([(a - o) / step for a, o in zip(proj.to_xy(*np.array(t).T[:2]), (x0, y0))], 1)
-    width = min(2.4, max(1.2, size * .0095)) if len(tracks) == 1 else min(1.6, max(1.0, size * .006))
-    route = draw_lines((ny, nx), [cells(t) for t in tracks], max(width / cell, 2))
-    edge = max(2, round(1.2 / cell))
-    route[:edge] = route[-edge:] = False
-    route[:, :edge] = route[:, -edge:] = False
-    marks = dots((ny, nx), cells(spots) if len(spots) else [], max(1.3, width * .8) / cell, max(5.5, width * 3) / cell)
-    marks = untangle(marks)
-    route = untangle(route & ~marks)
-    land = untangle(land | route | marks)
-    if not land.any():
-        raise PrintError("There's no land here to print.")
-    corner = np.zeros((ny + 1, nx + 1), bool)
+class Scene:
+    """A piece of the world laid out in millimeters, ready to be cut into prints."""
+
+    def __init__(self, tracks, spots, long, width=None, depth=None, hill=None, base=BASE, outline=None, world=(), pad=None, extra=(0, 0)):
+        """long, width, depth: finished size in mm. extra: how much of that the frame and title take up."""
+        if not tracks:
+            raise PrintError("There are no routes to print here yet.")
+        width, depth = width and width - extra[0], depth and depth - extra[1]
+        every = np.array([(lat, lon) for rings in outline for lon, lat in rings[0]] if outline else [p[:2] for t in tracks for p in t])
+        lon0 = np.median(every[:, 1])
+        lons = (every[:, 1] - lon0 + 180) % 360 - 180 + lon0
+        self.proj = Projection((every[:, 0].min() + every[:, 0].max()) / 2, (lons.min() + lons.max()) / 2)
+        x, y = self.proj.to_xy(every[:, 0], every[:, 1])
+        w, h = max(np.ptp(x), 400), max(np.ptp(y), 400)
+        edge = max(w, h) * (pad if pad is not None else .05 if outline else .1)
+        w, h = w + 2 * edge, h + 2 * edge
+        if width and depth:                                                    # exact size: show more land on the short side
+            self.scale = min(width / w, depth / h)
+            self.W, self.D = width, depth
+        else:
+            w, h = max(w, h * .62), max(h, w * .5)
+            self.scale = width / w if width else depth / h if depth else min((long - extra[0]) / w, (long - extra[1]) / h)      # mm per meter on the ground
+            self.W, self.D = w * self.scale, h * self.scale
+        self.x0, self.y0 = (x.min() + x.max() - self.W / self.scale) / 2, (y.min() + y.max() - self.D / self.scale) / 2
+        self.outline, self.world, self.base = outline, world, base
+        self.route = [self.mm(t) for t in tracks]
+        self.spots = self.mm(spots) if len(spots) else np.zeros((0, 2))
+        big = max(self.W, self.D)
+        self.line = min(3.0, max(1.2, big * .0095)) if len(tracks) == 1 else min(2.2, max(1.0, big * .006))
+        cell = big / 240
+        ground, land = self.ground(0, 0, math.ceil(self.W / cell), math.ceil(self.D / cell), cell)
+        if not land.any():
+            raise PrintError("There's no land here to print.")
+        self.wanted = hill
+        self.measure(ground[corners(land)])
+        self.sketch = land, cell
+        apart, kept = max(5.5, self.line * 3), []                              # photo spots, thinned out once for the whole map
+        for p in self.spots:
+            if all((p[0] - a) ** 2 + (p[1] - b) ** 2 >= apart ** 2 for a, b in kept):
+                kept.append(p)
+        self.spots = kept
+
+    def measure(self, seen):
+        """Sets how heights on the ground turn into heights on the print."""
+        self.lo, hi = np.percentile(seen, .2), np.percentile(seen, 99.95)
+        if self.outline and self.lo < 400:
+            self.lo = max(0, self.lo)
+        self.span, big = max(hi - self.lo, 1), min(max(self.W, self.D), 260)
+        true = self.span * self.scale
+        self.hill = self.wanted or float(np.clip(true * 1.6, big * .045, big * .15))
+        self.stretch = round(float(self.hill / true), 1)
+
+    def mm(self, points):
+        a = np.array([p[:2] for p in points], float)
+        x, y = self.proj.to_xy(a[:, 0], a[:, 1])
+        return np.stack([(x - self.x0) * self.scale, (y - self.y0) * self.scale], 1)
+
+    def ground(self, i, j, nx, ny, cell):
+        """Terrain heights at the corners of a window of the grid, and which of its cells are land."""
+        step = cell / self.scale
+        x0, y0 = self.x0 + i * step, self.y0 + j * step
+        gx, gy = np.meshgrid(x0 + np.arange(-1, nx + 2) * step, y0 + np.arange(-1, ny + 2) * step)       # one extra all round, for the blur
+        ground = blur(heights(*self.proj.to_latlon(gx, gy), step, math.degrees(self.proj.lat)))[1:-1, 1:-1]
+        shape = (ny, nx)
+        if self.outline:
+            return ground, rasterize(self.outline, self.proj, x0, y0, step, shape)
+        middle = (ground[:-1, :-1] + ground[1:, :-1] + ground[:-1, 1:] + ground[1:, 1:]) / 4
+        grow = min(60, int(2500 / step) + 1)                                   # stay clear of the simplified coastline
+        wide = (ny + 2 * grow, nx + 2 * grow)
+        inside = rasterize(self.world, self.proj, x0 - grow * step, y0 - grow * step, step, wide) if len(self.world) else np.ones(wide, bool)
+        for _ in range(grow):
+            inside = inside[1:-1, 1:-1] & inside[:-2, 1:-1] & inside[2:, 1:-1] & inside[1:-1, :-2] & inside[1:-1, 2:]
+        return ground, (middle > .5) | inside
+
+    def window(self, i, j, nx, ny, cell, frame=False):
+        """Land, route and photo spots for part of the grid, as solids in map millimeters."""
+        ground, land = self.ground(i, j, nx, ny, cell)
+        local = lambda pts: pts / cell - (i, j)
+        box = np.array([[-20, -20], [nx + 20, ny + 20]])
+        lines = [p for p in map(local, self.route) if (p.max(0) > box[0]).all() and (p.min(0) < box[1]).all()]
+        route = draw_lines((ny, nx), lines, max(self.line / cell, 2)) if lines else np.zeros((ny, nx), bool)
+        if frame:
+            e = max(2, round(1.2 / cell))
+            route[:e] = route[-e:] = False
+            route[:, :e] = route[:, -e:] = False
+        marks = np.zeros((ny, nx), bool)
+        r = max(1.3, self.line * .8) / cell
+        for x, y in (local(np.array(p)) for p in self.spots):
+            if -r < x < nx + r and -r < y < ny + r:
+                n = int(r) + 2
+                jj, ii = np.mgrid[max(0, int(y) - n):max(0, min(ny, int(y) + n + 1)), max(0, int(x) - n):max(0, min(nx, int(x) + n + 1))]
+                marks[jj, ii] |= (ii + .5 - x) ** 2 + (jj + .5 - y) ** 2 <= r ** 2
+        marks = untangle(marks)
+        route = untangle(route & ~marks)
+        land = untangle(land | route | marks)
+        top = self.base + FLOOR + np.clip((ground - self.lo) / self.span, 0, 1.04) * self.hill
+        at = (cell, i * cell, j * cell)
+        return {"Land": solid(land, self.base, top, *at), "Route": solid(route, top, top + RAISE, *at), "Photo spots": solid(marks, top, top + RAISE + .8, *at)}
+
+
+SLOTS = {"Base": 1, "Land": 2, "Route": 3, "Photo spots": 4, "Lettering": 4}
+
+
+def corners(cells):
+    c = np.zeros((cells.shape[0] + 1, cells.shape[1] + 1), bool)
     for s in (np.s_[:-1, :-1], np.s_[:-1, 1:], np.s_[1:, :-1], np.s_[1:, 1:]):
-        corner[s] |= land
-    lo, hi = np.percentile(ground[corner], .2), np.percentile(ground[corner], 99.95)
-    if outline and lo < 400:
-        lo = max(0, lo)
-    true = max(hi - lo, 1) * scale
-    tall = float(np.clip(true * 1.6, size * .045, size * .15)) * hills
-    top = BASE + FLOOR + np.clip((ground - lo) / max(hi - lo, 1), 0, 1.04) * tall
-    W, H, strip = nx * cell, ny * cell, 17 if title or detail else 0
-    margin = 2.0
-    parts = [("Base", 1, plate(W + 2 * margin, H + 2 * margin + strip, 0, BASE)),
-             ("Land", 2, solid(land, BASE, top, cell, margin, margin + strip)),
-             ("Route", 3, solid(route, top, top + RAISE, cell, margin, margin + strip)),
-             ("Photo spots", 4, solid(marks, top, top + RAISE + .8, cell, margin, margin + strip)),
-             ("Lettering", 4, caption(title, detail, W + 2 * margin, 1.5, BASE, .2 if fine else .3))]
-    return [p for p in parts if p[2] is not None], {"stretch": round(tall / true, 1)}
+        c[s] |= cells
+    return c
+
+
+def shift(mesh, x, y):
+    return mesh and (mesh[0] + (x, y, 0), mesh[1])
+
+
+# A piece is something printed on its own: {"name", "parts": [(name, slot, mesh)], "at": where it belongs in the finished map, "label"}
+def one_piece(scene, title, detail, fine):
+    """The whole map as a single framed print."""
+    cell = max(.4, max(scene.W, scene.D) / 500) if fine else max(scene.W, scene.D) / 190
+    nx, ny = max(2, round(scene.W / cell)), max(2, round(scene.D / cell))
+    strip, m = 17 if title or detail else 0, FRAME
+    parts = [("Base", plate(scene.W + 2 * m, scene.D + 2 * m + strip, 0, scene.base))]
+    parts += [(n, shift(trim(s) if fine else s, m, m + strip)) for n, s in scene.window(0, 0, nx, ny, cell, True).items()]
+    parts.append(("Lettering", caption(title, detail, scene.W + 2 * m, 1.5, scene.base, .2 if fine else .3)))
+    return [{"name": title or "Map", "parts": [(n, SLOTS[n], s) for n, s in parts if s is not None], "at": (0, 0)}]
+
+
+# ---------- tiles ----------
+def as_solid(mesh):
+    return m3.Manifold(m3.Mesh(vert_properties=np.asarray(mesh[0], np.float32), tri_verts=np.asarray(mesh[1], np.uint32)))
+
+
+def as_mesh(s, least=.4):
+    """Back to corners and triangles, without crumbs too small to print."""
+    s = [p for p in s.decompose() if p.volume() > least]
+    if not s:
+        return None
+    m = m3.Manifold.batch_boolean(s, m3.OpType.Add).to_mesh() if len(s) > 1 else s[0].to_mesh()
+    return np.asarray(m.vert_properties, float)[:, :3], np.asarray(m.tri_verts, np.int64)
+
+
+def trim(mesh, least=.4):
+    """The same solid with far fewer triangles, never more than 0.02 mm off."""
+    return mesh and as_mesh(as_solid(mesh).simplify(.02), least)
+
+
+def digits(n, h=16.0):
+    """A number in seven-segment strokes, mirrored so it reads right from underneath."""
+    w, t = h * .5, h * .13
+    bars = {"a": (0, h - t, w, h), "d": (0, 0, w, t), "g": (0, h / 2 - t / 2, w, h / 2 + t / 2), "f": (0, h / 2, t, h), "e": (0, 0, t, h / 2), "b": (w - t, h / 2, w, h), "c": (w - t, 0, w, h / 2)}
+    lit = {"0": "abcdef", "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc", "5": "afgcd", "6": "afgedc", "7": "abc", "8": "abcdefg", "9": "abcdfg"}
+    text, step, out = str(n), w * 1.45, []
+    left = -(len(text) * step - (step - w)) / 2
+    for k, c in enumerate(text):
+        for b in lit[c]:
+            x0, y0, x1, y1 = bars[b]
+            x0, x1 = x0 + left + k * step, x1 + left + k * step
+            out.append(m3.CrossSection([[(-x1, y0 - h / 2), (-x0, y0 - h / 2), (-x0, y1 - h / 2), (-x1, y1 - h / 2)]]))
+    if text.strip("69") == "" or text in ("6", "9"):                            # a bar marks the bottom of 6 and 9
+        out.append(m3.CrossSection([[(-w / 2, -h / 2 - 2.2 * t), (w / 2, -h / 2 - 2.2 * t), (w / 2, -h / 2 - 1.2 * t), (-w / 2, -h / 2 - 1.2 * t)]]))
+    return m3.CrossSection.batch_boolean(out, m3.OpType.Add)
+
+
+KEY = [(-4.6, -7.5), (4.6, -7.5), (2.4, 0), (4.6, 7.5), (-4.6, 7.5), (-2.4, 0)]    # bow tie, across the seam
+
+
+def layout(scene, shape, tile):
+    if shape == "square":
+        return arrange(scene, shape, tile, 0, 0)
+    tries = [arrange(scene, shape, tile, a, b) for b in (0, .5) for a in (0, .25)]      # start the grid where it takes the fewest tiles
+    return min((t for t in tries if t[0]), key=lambda t: len(t[0]), default=tries[0])
+
+
+def arrange(scene, shape, tile, dx, dy):
+    """Where the tiles go: [(corner points, middle)], and the seams between them [(first, second, x, y, angle)]."""
+    land, cell = scene.sketch
+    spots, seams = {}, []
+    if shape == "square":
+        nx, ny = max(1, math.ceil(scene.W / tile - .02)), max(1, math.ceil(scene.D / tile - .02))
+        a, b = scene.W / nx, scene.D / ny
+        for r in range(ny):
+            for c in range(nx):
+                spots[r, c] = ([(c * a, r * b), (c * a + a, r * b), (c * a + a, r * b + b), (c * a, r * b + b)], (c * a + a / 2, r * b + b / 2))
+        near = lambda r, c: ((r, c + 1), (r + 1, c))
+    else:
+        side = tile / math.sqrt(3)                                             # tile is the width between two flat sides
+        cols, rows = math.ceil(scene.W / tile) + 3, math.ceil(scene.D / (1.5 * side)) + 3
+        ox, oy = scene.W / 2 - (cols // 2 + dx) * tile, scene.D / 2 - (rows // 2 // 2 * 2 + dy) * 1.5 * side
+        for r in range(rows):
+            for c in range(cols):
+                x, y = ox + c * tile + (r % 2) * tile / 2, oy + r * 1.5 * side
+                spots[r, c] = ([(x + side * math.sin(math.radians(60 * k)), y - side * math.cos(math.radians(60 * k))) for k in range(6)], (x, y))
+        near = lambda r, c: ((r, c + 1), (r + 1, c + r % 2), (r + 1, c - 1 + r % 2))
+    # keep tiles that carry a fair share of the map, any of the route, or (for a country) any land worth printing
+    trail = np.concatenate(scene.route)
+    ny, nx = land.shape
+    cx, cy = np.meshgrid((np.arange(nx) + .5) * cell, (np.arange(ny) + .5) * cell)
+    whole, keep = abs(area(next(iter(spots.values()))[0])) / cell ** 2, {}
+    for k, (pts, mid) in spots.items():
+        inside = within(pts, cx, cy)
+        share = (inside & land).sum() / whole if scene.outline else inside.sum() / whole
+        if share > (.03 if scene.outline else .3 if shape != "square" else 0) or within(pts, trail[:, 0], trail[:, 1]).any():
+            keep[k] = (pts, mid)
+    order = sorted(keep, key=lambda k: (-k[0], k[1]))                          # numbered like reading a page, from the back left
+    number = {k: n for n, k in enumerate(order)}
+    for k in order:
+        for other in near(*k):
+            if other in number:
+                (x, y), (u, v) = keep[k][1], keep[other][1]
+                seams.append((number[k], number[other], (x + u) / 2, (y + v) / 2, math.degrees(math.atan2(v - y, u - x))))
+    return [keep[k] for k in order], seams
+
+
+def area(p):
+    return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(p, p[1:] + p[:1])) / 2
+
+
+def within(pts, x, y):
+    """Inside a convex shape given counterclockwise."""
+    ok = np.ones(np.shape(x), bool)
+    for a, b in zip(pts, pts[1:] + pts[:1]):
+        ok &= (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]) >= 0
+    return ok
+
+
+def tiled(scene, shape, tile, keys, title, detail, fine, bed):
+    """The map cut into tiles that each print on their own and fit together without gaps."""
+    spots, seams = layout(scene, shape, tile)
+    if len(spots) > 60:
+        raise PrintError(f"That would take {len(spots)} tiles. Make the map smaller or the tiles bigger, for 60 at most.")
+    if len(spots) < 2:
+        raise PrintError("That fits on one tile. Make the map bigger or the tiles smaller.")
+    corner, far = np.min([np.min(p, 0) for p, _ in spots], 0), np.max([np.max(p, 0) for p, _ in spots], 0)
+    rough = max(far - corner) / 240                                            # tiles can reach past the map, so take heights from all of them
+    ground, land = scene.ground(math.floor(corner[0] / rough), math.floor(corner[1] / rough), *(int(n) + 1 for n in (far - corner) / rough), rough)
+    if land.any():
+        scene.measure(ground[corners(land)])
+    cell = .45 if fine else max(1.0, max(scene.W, scene.D) / 230)
+    play = .1 if fine else .5                                                  # trimmed off each side, so tiles slide together
+    pocket = {k: [] for k in range(len(spots))}
+    if keys and fine:
+        for a, b, x, y, turn in seams:
+            for k in (a, b):
+                pocket[k].append(m3.CrossSection([KEY]).offset(.12, m3.JoinType.Miter).rotate(turn - 90).translate((x, y)))
+    pieces = []
+    for n, (pts, mid) in enumerate(spots):
+        lo, hi = np.min(pts, 0), np.max(pts, 0)
+        i, j = math.floor(lo[0] / cell) - 1, math.floor(lo[1] / cell) - 1
+        solids = scene.window(i, j, math.ceil(hi[0] / cell) + 1 - i, math.ceil(hi[1] / cell) + 1 - j, cell)
+        shape2 = m3.CrossSection([pts]).offset(-play, m3.JoinType.Miter)
+        base = m3.Manifold.extrude(shape2, scene.base)
+        if fine:
+            holes = [m3.Manifold.extrude(p, 3.3).translate((0, 0, -.2)) for p in pocket[n]]
+            holes.append(m3.Manifold.extrude(digits(n + 1).translate(tuple(mid)), .8).translate((0, 0, -.2)))
+            base = base - m3.Manifold.batch_boolean(holes, m3.OpType.Add)
+        cutter = m3.Manifold.extrude(shape2, 1000)
+        parts = [("Base", 1, as_mesh(base))]
+        for name, s in solids.items():
+            if s is not None:
+                cut = as_solid(s) ^ cutter
+                got = as_mesh(cut.simplify(.02) if fine else cut)
+                if got is not None:
+                    parts.append((name, SLOTS[name], got))
+        pieces.append({"name": f"Tile {n + 1}", "grow": 0 if fine else .8, "label": str(n + 1), "at": (float(lo[0]), float(lo[1])),
+                       "parts": [(a, b, shift(c, -lo[0], -lo[1])) for a, b, c in parts]})
+    if title or detail:
+        w = min(bed[0] - 20, 180, max(90, scene.W))
+        pieces.append({"name": "Name plate", "at": ((scene.W - w) / 2, min(p["at"][1] for p in pieces) - 28), "parts": [
+            ("Base", 1, plate(w, 20, 0, scene.base)), ("Lettering", 4, caption(title, detail, w, 1.5, scene.base, .2 if fine else .3))]})
+        pieces[-1]["parts"] = [p for p in pieces[-1]["parts"] if p[2] is not None]
+    if keys:
+        one = m3.Manifold.extrude(m3.CrossSection([KEY]).offset(-.05, m3.JoinType.Miter), 2.8)
+        across = max(1, int((min(bed[0], 200) - 20) // 12))
+        many = [one.translate((5 + (k % across) * 12, 8 + (k // across) * 18, 0)) for k in range(len(seams) + 2)]
+        pieces.append({"name": "Keys", "at": None, "parts": [("Keys", 1, as_mesh(m3.Manifold.batch_boolean(many, m3.OpType.Add)))]})
+    return pieces, {"tiles": len(spots), "keys": len(seams) + 2 if keys else 0}
 
 
 # ---------- stage profile ----------
-def profile(points, photo_d, title, detail, size, hills, fine):
+def profile(points, photo_d, title, detail, size, height, deep, fine):
     """points: [(distance, altitude)] in meters. Printed lying down; stands on its long edge."""
     if len(points) < 2 or points[0][1] is None:
         raise PrintError("This ride has no elevation, so there's no profile to print.")
@@ -366,8 +583,9 @@ def profile(points, photo_d, title, detail, size, hills, fine):
     nx = round(size / cell)
     at = (np.arange(nx) + .5) / nx * d[-1]
     alt = np.interp(at, d, a)
-    deep, strip = 11.0, 19.0
-    tall = size * .3 * hills
+    strip = 19.0
+    height = max(strip + 12, height or strip + size * .3)
+    tall = height - strip
     room = max(np.ptp(alt), 80)
     top = strip + 7 + (alt - alt.min()) / room * (tall - 7)
     ny = round((top.max() + cell) / cell)
@@ -386,24 +604,86 @@ def profile(points, photo_d, title, detail, size, hills, fine):
              ("Climbs, 6% and up", 3, solid(steep, deep, deep + .8, cell)),
              ("Photo spots", 4, solid(marks, deep, deep + 1.4, cell)),
              ("Lettering", 4, caption(title, detail, size, 1.2, deep, .2 if fine else .3, center=False))]
-    return [p for p in parts if p[2] is not None], {}
+    parts = [(n, k, trim(m) if fine else m) for n, k, m in parts if m is not None]
+    return [{"name": title or "Stage profile", "parts": [p for p in parts if p[2] is not None], "at": (0, 0)}], {"hill": round(height, 1), "stands": True}
 
 
-# ---------- files ----------
-def facts(parts):
-    v = np.concatenate([p[2][0] for p in parts])
-    return [round(float(x), 1) for x in v.max(0) - v.min(0)]
+# ---------- plates and files ----------
+def extent(piece):
+    v = np.concatenate([p[2][0] for p in piece["parts"]])
+    return v.min(0), v.max(0)
 
 
-def as_preview(parts, info):
+def settings(path):
+    """Printer settings from a project saved in the slicer: (config, application, bed size, bed corner), or None."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            config = json.loads(z.read("Metadata/project_settings.config"))
+            head = z.read("3D/3dmodel.model")[:6000].decode("utf8", "ignore")
+        bed = np.array([[float(n) for n in p.split("x")] for p in config["printable_area"]])
+        app = re.search(r'name="Application">([^<]+)<', head)
+        if len(config.get("filament_colour", [])) < 4 or not app:
+            return None
+        return config, app[1], tuple(np.ptp(bed, axis=0)), tuple(bed.min(0))
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        return None
+
+
+TOWER = 45                 # mm: kept free on each plate for the slicer's prime tower
+
+
+def pack(pieces, bed):
+    """Spreads pieces over as few plates as it can: [([(piece, x, y)], corner of the prime tower or None)]."""
+    gap, edge, plates = 5, 5, []
+    room, deep = bed[0] - 2 * edge - TOWER, bed[1] - 2 * edge
+    for p in pieces:
+        w, d = (extent(p)[1] - extent(p)[0])[:2] + p.get("grow", 0)
+        if w > bed[0] - 1 or d > bed[1] - 1:
+            raise PrintError(f"{'This' if len(pieces) == 1 else p['name']} is {w:.0f} x {d:.0f} mm, which is bigger than your {bed[0]:.0f} x {bed[1]:.0f} mm printer bed. " +
+                             ("Make it smaller, or split it into tiles." if len(pieces) == 1 else "Make the tiles smaller."))
+        if w > room or d > deep:                                               # nearly fills the bed: gets its own plate
+            side, back = w <= bed[0] - TOWER - 1, d <= bed[1] - TOWER - 1
+            x = (bed[0] - TOWER - w) / 2 if side else (bed[0] - w) / 2
+            y = (bed[1] - TOWER - d) / 2 if back and not side else (bed[1] - d) / 2
+            plates.append({"items": [(p, x, y)], "full": True, "tower": (bed[0] - 38, bed[1] - 60) if side else (12, bed[1] - 38) if back else None})
+            continue
+        for q in plates + [None]:
+            if q is None:
+                q = {"items": [], "x": 0, "y": 0, "row": 0, "w": 0, "d": 0, "tower": (bed[0] - 38, bed[1] - 60)}
+                plates.append(q)
+            if q.get("full"):
+                continue
+            x, y, row = q["x"], q["y"], q["row"]
+            if x + w > room:
+                x, y, row = 0, y + row + gap, 0
+            if y + d <= deep:
+                q["items"].append((p, x, y))
+                q.update(x=x + w + gap, y=y, row=max(row, d), w=max(q["w"], x + w), d=max(q["d"], y + d))
+                break
+    return [(q["items"] if q.get("full") else [(p, x + edge + (room - q["w"]) / 2, y + edge + (deep - q["d"]) / 2) for p, x, y in q["items"]], q["tower"]) for q in plates]
+
+
+def as_preview(pieces, info):
     """For the 3D view in the browser: a JSON header, then each part's corners and triangles."""
-    body, head = b"", {"size": facts(parts), "parts": [], **info}
-    for name, slot, (v, f) in parts:
-        body += v.astype("<f4").tobytes() + f.astype("<u4").tobytes()
-        head["parts"].append({"name": name, "slot": slot, "corners": len(v), "triangles": len(f)})
+    body, head, lo, hi = [], {"parts": [], "labels": [], **info}, [], []
+    for piece in pieces:
+        if piece["at"] is None:
+            continue
+        a, b = extent(piece)
+        x, y = piece["at"]
+        if piece["name"] != "Name plate":
+            g = piece.get("grow", 0) / 2
+            lo.append(a + (x - g, y - g, 0)); hi.append(b + (x + g, y + g, 0))
+        if piece.get("label"):
+            head["labels"].append([piece["label"], *((a + b) / 2 + (x, y, 0))[:2].round(1).tolist(), round(float(b[2]), 1)])
+        for name, slot, (v, f) in piece["parts"]:
+            body += [(v + (x, y, 0)).astype("<f4").tobytes(), f.astype("<u4").tobytes()]
+            head["parts"].append({"name": name, "slot": slot, "corners": len(v), "triangles": len(f)})
+    lo, hi = np.min(lo, 0), np.max(hi, 0)
+    head["from"], head["size"] = lo.round(2).tolist(), (hi - lo).round(1).tolist()
     h = json.dumps(head).encode()
     h += b" " * (-len(h) % 4)
-    return struct.pack("<I", len(h)) + h + body
+    return struct.pack("<I", len(h)) + h + b"".join(body)
 
 
 def as_stl(parts):
@@ -418,30 +698,62 @@ def as_stl(parts):
     return b"immichcyclist".ljust(80) + struct.pack("<I", sum(len(p[2][1]) for p in parts)) + b"".join(out)
 
 
-def as_3mf(parts, name):
-    esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
-    top = len(parts) + 1
-    w, h, _ = facts(parts)
-    out = io.StringIO()
-    out.write('<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
-              f'<metadata name="Title">{esc(name)}</metadata>\n<metadata name="Application">immichcyclist</metadata>\n<resources>\n')
-    for k, (part, _, (v, f)) in enumerate(parts, 1):
-        out.write(f'<object id="{k}" name="{esc(part)}" type="model"><mesh><vertices>\n')
-        out.write("".join('<vertex x="%.3f" y="%.3f" z="%.3f"/>\n' % tuple(p) for p in v.tolist()))
-        out.write("</vertices><triangles>\n")
-        out.write("".join('<triangle v1="%d" v2="%d" v3="%d"/>\n' % tuple(t) for t in f.tolist()))
-        out.write("</triangles></mesh></object>\n")
-    out.write(f'<object id="{top}" name="{esc(name)}" type="model"><components>' + "".join(f'<component objectid="{k}"/>' for k in range(1, top)) +
-              f'</components></object>\n</resources>\n<build><item objectid="{top}" transform="1 0 0 0 1 0 0 0 1 {135 - w / 2:.2f} {135 - h / 2:.2f} 0"/></build>\n</model>\n')
-    # Which filament each part uses, in the form Orca, Bambu Studio and Snapmaker Orca read
-    config = f'<?xml version="1.0" encoding="UTF-8"?>\n<config>\n<object id="{top}">\n<metadata key="name" value="{esc(name)}"/>\n<metadata key="extruder" value="1"/>\n'
-    for k, (part, slot, _) in enumerate(parts, 1):
-        config += f'<part id="{k}" subtype="normal_part">\n<metadata key="name" value="{esc(part)}"/>\n<metadata key="extruder" value="{slot}"/>\n</part>\n'
-    config += "</object>\n</config>\n"
-    file = io.BytesIO()
+def as_3mf(plates, name, bed, printer=None, colors=None):
+    """One file. With printer settings it's a full project with every plate; without, it's a single plate of parts."""
+    esc = lambda t: str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+    n = len(plates)
+    cols = math.ceil(math.sqrt(n)) if math.sqrt(n) > round(math.sqrt(n)) else round(math.sqrt(n))      # how the slicer lines plates up
+    corner = printer[3] if printer else (0, 0)
+    file, build, config, listed, new = io.BytesIO(), [], [], [], 1
     with zipfile.ZipFile(file, "w", zipfile.ZIP_DEFLATED, compresslevel=5) as z:
         z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/><Default Extension="config" ContentType="application/xml"/></Types>')
         z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>')
-        z.writestr("3D/3dmodel.model", out.getvalue())
-        z.writestr("Metadata/model_settings.config", config)
+        with z.open("3D/3dmodel.model", "w", force_zip64=True) as out:
+            say = lambda t: out.write(t.encode())
+            say('<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021">\n'
+                f'<metadata name="Application">{esc(printer[1] if printer else "immichcyclist")}</metadata>\n' + ('<metadata name="BambuStudio:3mfVersion">1</metadata>\n' if printer else "") +
+                f'<metadata name="Title">{esc(name)}</metadata>\n<resources>\n')
+            for k, (items, _) in enumerate(plates):
+                ox, oy, mine = (k % cols) * bed[0] * 1.2 + corner[0], -(k // cols) * bed[1] * 1.2 + corner[1], []
+                for piece, x, y in items:
+                    low, ids = extent(piece)[0], []
+                    for part, slot, (v, f) in piece["parts"]:
+                        say(f'<object id="{new}" name="{esc(part)}" type="model"><mesh><vertices>\n')
+                        for c in range(0, len(v), 50000):
+                            say("".join('<vertex x="%.3f" y="%.3f" z="%.3f"/>\n' % tuple(p) for p in v[c:c + 50000].tolist()))
+                        say("</vertices><triangles>\n")
+                        for c in range(0, len(f), 50000):
+                            say("".join('<triangle v1="%d" v2="%d" v3="%d"/>\n' % tuple(t) for t in f[c:c + 50000].tolist()))
+                        say("</triangles></mesh></object>\n")
+                        ids.append((new, part, slot))
+                        new += 1
+                    say(f'<object id="{new}" name="{esc(piece["name"])}" type="model"><components>' + "".join(f'<component objectid="{a}"/>' for a, _, _ in ids) + "</components></object>\n")
+                    build.append(f'<item objectid="{new}" transform="1 0 0 0 1 0 0 0 1 {ox + x - low[0]:.3f} {oy + y - low[1]:.3f} 0" printable="1"/>')
+                    # Which filament each part uses, in the form Orca, Bambu Studio and Snapmaker Orca read
+                    config.append(f'<object id="{new}">\n<metadata key="name" value="{esc(piece["name"])}"/>\n<metadata key="extruder" value="1"/>\n' + "".join(
+                        f'<part id="{a}" subtype="normal_part">\n<metadata key="name" value="{esc(b)}"/>\n<metadata key="extruder" value="{c}"/>\n</part>\n' for a, b, c in ids) + "</object>\n")
+                    mine.append(new)
+                    new += 1
+                listed.append((k, mine))
+            say("</resources>\n<build>\n" + "\n".join(build) + "\n</build>\n</model>\n")
+        if printer:
+            for k, mine in listed:
+                config.append(f'<plate>\n<metadata key="plater_id" value="{k + 1}"/>\n<metadata key="plater_name" value=""/>\n<metadata key="locked" value="false"/>\n' + "".join(
+                    f'<model_instance>\n<metadata key="object_id" value="{o}"/>\n<metadata key="instance_id" value="0"/>\n<metadata key="identify_id" value="{o * 10}"/>\n</model_instance>\n' for o in mine) + "</plate>\n")
+            c = dict(printer[0])
+            towers = [t for _, t in plates]
+            c["enable_prime_tower"] = "1" if all(towers) else "0"
+            if all(towers):
+                c["wipe_tower_x"], c["wipe_tower_y"] = ([f"{corner[i] + t[i]:.1f}" for t in towers] for i in (0, 1))
+            c["filament_colour"] = [x.upper() for x in colors[:4]] + list(c["filament_colour"][4:]) if colors else c["filament_colour"]
+            z.writestr("Metadata/project_settings.config", json.dumps(c, indent=4))
+        z.writestr("Metadata/model_settings.config", '<?xml version="1.0" encoding="UTF-8"?>\n<config>\n' + "".join(config) + "</config>\n")
     return file.getvalue()
+
+
+def bundle(files):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+        for name, data in files:
+            z.writestr(name, data)
+    return out.getvalue()

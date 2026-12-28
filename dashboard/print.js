@@ -1,7 +1,7 @@
 // The 3D print page: choices on the right, a model you can turn on the left.
 import * as THREE from "/three/three.module.js";
 
-let box = null, scene, camera, renderer, model, tools, subject, latest = 0, wait, turn = { a: -.5, b: .85, far: 330 };
+let box = null, scene, camera, renderer, model, tools, subject, latest = 0, wait, turn = { a: -.5, b: .85, far: 330 }, setup = {};
 let tints = { 1: "#2f5f8a", 2: "#84a35c", 3: "#e2622a", 4: "#ffffff" };
 try { tints = { ...tints, ...JSON.parse(localStorage.getItem("tints") || "{}") }; } catch {}
 
@@ -18,6 +18,7 @@ const keys = e => { if (e.key === "Escape") { e.stopImmediatePropagation(); clos
 export function open(what, helpers) {
   close();
   subject = what; tools = helpers;
+  setup = tools.config || {};
   const { el, num, far, high, day } = tools, r = subject.ride, land = subject.kind === "ride" && !r.type.startsWith("Virtual");
   const canProfile = subject.kind === "ride" && r.points.length > 1 && r.points[0][1] != null;
   const total = subject.kind === "country" ? subject.rides.reduce((a, x) => a + x.dist, 0) : 0;
@@ -37,12 +38,22 @@ export function open(what, helpers) {
   form.append(el("label", {}, el("span", { className: "name", textContent: "Title" }), el("input", { type: "text", name: "title", maxLength: 90, value: subject.kind === "ride" ? r.name : subject.country })));
   form.append(el("label", {}, el("span", { className: "name", textContent: "Line below it" }), el("input", { type: "text", name: "detail", maxLength: 90,
     value: subject.kind === "ride" ? [day(r.local, { month: "long", day: "numeric", year: "numeric" }), far(r.dist), high(r.climb)].join("   ") : num(subject.rides.length) + (subject.rides.length === 1 ? " ride" : " rides") + "   " + (tools.metric ? num(total / 1000) + " km" : num(total / 1609.344) + " mi") })));
-  const slide = (name, text, min, max, step, value, show) => {
-    const out = el("span", { className: "quiet", textContent: show(value) }), i = el("input", { type: "range", name, min, max, step, value });
-    i.addEventListener("input", () => { out.textContent = show(+i.value); });
-    return el("label", {}, el("span", { className: "row" }, el("span", { className: "name", textContent: text }), out), i);
-  };
-  form.append(slide("size", "Longest side", 80, 240, 10, 180, v => v + " mm"), slide("hills", "Hill height", .5, 2, .1, 1, v => v === 1 ? "Normal" : Math.round(v * 100) + "%"));
+  const saved = (k, v) => { try { return localStorage.getItem(k) || v; } catch { return v; } };
+  // An empty box means "work it out": the preview fills in what that comes to
+  const size = (name, text, min, max, value, hint = "") => el("label", { className: "mm" }, el("span", { textContent: text }),
+    el("span", {}, el("input", { type: "number", name, min, max, step: "any", inputMode: "decimal", value: value ?? "", placeholder: hint }), " mm"));
+  const group = (className, ...parts) => el("div", { className }, ...parts);
+  form.append(el("fieldset", { className: "map" }, el("legend", { textContent: "Layout" }),
+    pick("layout", "one", "One piece", true), pick("layout", "hex", "Hexagon tiles", false), pick("layout", "square", "Square tiles", false),
+    group("tiles", size("tile", "Tile width, flat to flat", 40, 400, 100),
+      el("label", { className: "pick" }, el("input", { type: "checkbox", name: "keys", checked: true }), "Hidden keys to line up the tiles (plate at least 5 mm)"))));
+  form.append(el("fieldset", {}, el("legend", { textContent: "Size" }),
+    group("map", size("long", "Longest side", 60, 1500, 180), size("width", "Width", 40, 1500, null), size("depth", "Depth", 40, 1500, null),
+      size("hill", "Tallest hill", 1, 150, null), size("base", "Plate under the land", 1.2, 20, null),
+      el("p", { className: "small", id: "auto" })),
+    group("plaque", size("pwidth", "Width", 60, 600, 180), size("height", "Height", 35, 400, null), size("thick", "Thickness", 3, 60, 11))));
+  if (setup.bed && !setup.project) form.append(el("fieldset", {}, el("legend", { textContent: "Your printer bed" }),
+    size("bedx", "Width", 100, 1000, saved("bedx", setup.bed[0])), size("bedy", "Depth", 100, 1000, saved("bedy", setup.bed[1]))));
   if (subject.kind === "country" || r.photos.length) form.append(el("label", { className: "pick" }, el("input", { type: "checkbox", name: "photos", checked: subject.kind === "ride" }), "Mark where you took photos"));
   form.append(el("fieldset", { id: "slots" }));
   form.append(el("div", { className: "get" },
@@ -50,17 +61,29 @@ export function open(what, helpers) {
     el("button", { className: "second", type: "button", textContent: "Download STL, one color", onclick: () => save("stl") }),
     el("p", { className: "small", role: "status", id: "note" })));
   form.addEventListener("submit", e => { e.preventDefault(); save("3mf"); });
-  form.addEventListener("input", e => { if (e.target.type !== "color") { clearTimeout(wait); wait = setTimeout(preview, e.target.type === "text" ? 700 : 250); } });
+  form.noValidate = true;
+  form.addEventListener("input", e => {
+    const f = form.elements, n = e.target.name;
+    if (e.target.type === "color") return;
+    if (n === "layout") {                                                      // tiles are for bigger maps, so start them bigger
+      if (f.long.value === "180" && f.layout.value !== "one") f.long.value = 400;
+      else if (f.long.value === "400" && f.layout.value === "one") f.long.value = 180;
+    }
+    if (n === "bedx" || n === "bedy") try { localStorage.setItem(n, e.target.value); } catch {}
+    show();
+    clearTimeout(wait); wait = setTimeout(preview, /text|number/.test(e.target.type) ? 700 : 250);
+  });
 
   const canvas = el("canvas", { tabIndex: 0 });
   canvas.setAttribute("role", "img"); canvas.setAttribute("aria-label", "Preview of the print. Drag to turn it.");
   box = el("div", { id: "print" }, el("div", { id: "view" }, canvas, el("div", { id: "state", role: "status" }), el("p", {})), form);
   box.setAttribute("role", "dialog"); box.setAttribute("aria-modal", "true"); box.setAttribute("aria-label", "Make a 3D print");
   document.body.append(box);
+  show();
 
   renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
   scene = new THREE.Scene();
-  camera = new THREE.PerspectiveCamera(32, 1, 10, 4000);
+  camera = new THREE.PerspectiveCamera(32, 1, 10, 12000);
   scene.add(new THREE.HemisphereLight(0xffffff, 0x8a9aa6, 1.7));
   const sun = new THREE.DirectionalLight(0xffffff, 2.4); sun.position.set(-1.2, 1.1, .9); scene.add(sun);
   turn = { a: -.45, b: .8, far: 0 };
@@ -70,10 +93,22 @@ export function open(what, helpers) {
   preview();
 }
 
+// Shows only the boxes that matter for the chosen kind of print
+function show() {
+  const f = box.querySelector("form"), flat = f.elements.style && f.elements.style.value === "profile", tiles = !flat && f.elements.layout.value !== "one";
+  for (const x of f.querySelectorAll(".map")) x.hidden = flat;
+  f.querySelector(".plaque").hidden = !flat;
+  f.querySelector(".tiles").hidden = !tiles;
+  f.querySelector(".tiles .mm span").textContent = f.elements.layout.value === "square" ? "Tile width, at most" : "Tile width, flat to flat";
+  f.elements.long.disabled = !!(f.elements.width.value || f.elements.depth.value);
+}
+
 function choices(form_) {
-  const f = box.querySelector("form"), v = Object.fromEntries(new FormData(f));
+  const f = box.querySelector("form"), v = Object.fromEntries(new FormData(f)), flat = v.style === "profile";
   return { kind: subject.kind, id: subject.ride && subject.ride.id, country: subject.country, show: subject.show, style: v.style, area: v.area,
-    title: v.title, detail: v.detail, size: +v.size, hills: +v.hills, photos: !!v.photos, form: form_ };
+    title: v.title, detail: v.detail, photos: !!v.photos, form: form_, layout: v.layout, tile: v.tile, keys: !!v.keys, long: v.long,
+    width: flat ? v.pwidth : v.width, depth: v.depth, hill: v.hill, base: v.base, height: v.height, thick: v.thick, bedx: v.bedx, bedy: v.bedy,
+    colors: [1, 2, 3, 4].map(k => tints[k]) };
 }
 
 async function ask(form_) {
@@ -105,44 +140,70 @@ async function preview() {
     model.add(m);
   }
   const [w, h, z] = head.size, stands = head.parts[0].name === "Plaque";
-  for (const m of model.children) m.position.set(-w / 2, -h / 2, 0);
+  const [left, front] = head.from;
+  for (const m of model.children) m.position.set(-left - w / 2, -front - h / 2, 0);
   if (!stands) model.rotation.x = -Math.PI / 2;
-  model.userData = { key: stands + "", span: Math.hypot(w, h) };
+  model.userData = { key: stands + "", span: Math.hypot(w, h + (head.tiles ? 70 : 0)) };
   if (before !== model.userData.key) turn = stands ? { a: -.35, b: .18, far: 0 } : { a: -.45, b: .8, far: 0 };
+  for (const [text, x, y, z_] of head.labels) model.add(tag(text, x - left - w / 2, y - front - h / 2, z_ + 4, head));
   scene.add(model);
   slots(head.parts);
-  const inch = v => tools.metric ? "" : " (" + [w, h].map(x => (x / 25.4).toFixed(1)).join(" x ") + " in)";
-  let text = `${Math.round(w)} x ${Math.round(h)} mm${inch()}, ${Math.round(z)} mm ${stands ? "deep. Prints lying flat, then stands on its long edge." : "tall."}`;
+  const inch = () => tools.metric ? "" : " (" + [w, h].map(x => (x / 25.4).toFixed(1)).join(" x ") + " in)";
+  let text = `${mm(w)} x ${mm(h)} mm${inch()}${head.tiles ? " put together" : ""}, ${mm(z)} mm ${stands ? "deep. Prints lying flat, then stands on its long edge." : "tall."}`;
+  if (head.tiles) text += ` ${head.tiles} tiles` + (head.plates ? ` on ${head.plates === 1 ? "one plate" : head.plates + " plates"}${head.keys ? ", keys and name plate included" : ""}.` : ".");
   if (head.stretch) text += head.stretch > 1.15 ? ` Hills are ${head.stretch} times taller than life, so you can feel them.` : " Hills are close to true height.";
   if (head.rides && choices().area === "rides") text += ` Shows ${tools.num(head.rides)} of your rides.`;
   if (w / Math.max(1, choices().title.length) < 4) text += " A shorter title would print bigger and clearer.";
+  const f = box.querySelector("form").elements;
+  f.width.placeholder = mm(w); f.depth.placeholder = mm(h); f.height.placeholder = mm(h);
+  if (!stands) { f.hill.placeholder = mm(head.hill); f.base.placeholder = mm(head.base); }
+  box.querySelector("#auto").textContent = f.width.value && f.depth.value ? "The map shows extra land where your sizes are wider than the route."
+    : head.tiles && f.layout.value === "hex" ? "Hexagons reach a little past the map's edge. Leave a box empty to have it worked out for you." : "Leave a box empty to have it worked out for you.";
   box.querySelector("#view p").textContent = text;
+  note(head.problem || (head.tower === false ? "This fills the bed, so there's no room for a prime tower. It's turned off in the file." : ""));
   draw();
+}
+
+const mm = v => String(Math.round(v * 10) / 10);
+const note = t => { box.querySelector("#note").textContent = t; };
+
+// A tile's number, floating above it and always facing you
+function tag(text, x, y, z, head) {
+  const c = document.createElement("canvas"); c.width = c.height = 96;
+  const g = c.getContext("2d");
+  g.fillStyle = "#14304a"; g.beginPath(); g.arc(48, 48, 44, 0, 7); g.fill();
+  g.fillStyle = "#fff"; g.font = "700 50px Overpass, sans-serif"; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(text, 48, 53);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false }));
+  s.material.map.colorSpace = THREE.SRGBColorSpace;
+  s.scale.setScalar(Math.max(...head.size) * .045); s.center.set(.5, .5);
+  const at = new THREE.Group(); at.add(s); s.position.set(x, y, z);
+  return at;
 }
 
 function slots(parts) {
   const { el } = tools, f = box.querySelector("#slots"), by = new Map();
-  for (const p of parts) by.set(p.slot, [...(by.get(p.slot) || []), p.name]);
+  for (const p of parts) if (!(by.get(p.slot) || []).includes(p.name)) by.set(p.slot, [...(by.get(p.slot) || []), p.name]);
   f.replaceChildren(el("legend", { textContent: "Filament" }), ...[...by].sort().map(([slot, names]) => el("label", { className: "slot" },
-    el("input", { type: "color", value: tints[slot], oninput: e => { tints[slot] = e.target.value; try { localStorage.setItem("tints", JSON.stringify(tints)); } catch {} for (const m of model.children) if (m.userData.slot === slot) m.material.color.set(tints[slot]); draw(); } }),
+    el("input", { type: "color", value: tints[slot], oninput: e => { tints[slot] = e.target.value; try { localStorage.setItem("tints", JSON.stringify(tints)); } catch {} for (const m of model ? model.children : []) if (m.userData.slot === slot) m.material.color.set(tints[slot]); draw(); } }),
     names.join(", ").replace(/, ([A-Z])/g, (_, c) => ", " + c.toLowerCase()), el("span", { className: "quiet", textContent: "Slot " + slot }))));
 }
 
 async function save(form_) {
-  const note = box.querySelector("#note"), buttons = box.querySelectorAll(".get button");
-  buttons.forEach(b => { b.disabled = true; }); note.textContent = "Making the full-detail file. This can take a minute.";
+  const buttons = box.querySelectorAll(".get button"), tiles = choices().layout !== "one" && choices().style !== "profile";
+  buttons.forEach(b => { b.disabled = true; }); note(tiles ? "Making every tile in full detail. This can take a few minutes." : "Making the full-detail file. This can take a minute.");
   try {
     const r = await ask(form_), name = decodeURIComponent((r.headers.get("Content-Disposition") || "").split("''")[1] || "ride." + form_);
     const url = URL.createObjectURL(await r.blob()), a = tools.el("a", { href: url, download: name });
     document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
-    if (box) note.textContent = form_ === "3mf" ? "Downloaded. Open it in your slicer: each color is already set to its slot number." : "Downloaded.";
-  } catch (e) { if (box) note.textContent = e.message; }
+    if (box) note(form_ === "stl" ? (tiles ? "Downloaded: a ZIP with one STL for each tile." : "Downloaded.") : name.endsWith(".zip") ? "Downloaded: a ZIP with one 3MF for each plate. Colors are already set to their slot numbers."
+      : "Downloaded. Open it in your slicer" + (setup.project ? " as a project" : "") + ": each color is already set to its slot number.");
+  } catch (e) { if (box) note(e.message); }
   if (box) buttons.forEach(b => { b.disabled = false; });
 }
 
 function clear() {
   if (!model) return;
-  for (const m of model.children) { m.geometry.dispose(); m.material.dispose(); }
+  model.traverse(m => { if (m.isSprite) m.material.map.dispose(); else if (m.geometry) m.geometry.dispose(); if (m.material) m.material.dispose(); });
   scene.remove(model); model = null;
 }
 
@@ -160,7 +221,7 @@ function draw() {
 
 function hold(c) {
   const touches = new Map(); let gap = 0;
-  const zoom = k => { turn.far = Math.min(1500, Math.max(60, camera.userData.d * k)); draw(); };
+  const zoom = k => { turn.far = Math.min(8000, Math.max(60, camera.userData.d * k)); draw(); };
   c.addEventListener("pointerdown", e => { c.setPointerCapture(e.pointerId); touches.set(e.pointerId, [e.clientX, e.clientY]); gap = 0; });
   c.addEventListener("pointermove", e => {
     const p = touches.get(e.pointerId); if (!p) return;

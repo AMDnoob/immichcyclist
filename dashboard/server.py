@@ -3,11 +3,11 @@
 Sign-in uses your Immich account. Photos come straight from Immich with your own sign-in,
 and only the Immich user whose rides these are can open the dashboard.
 """
-import bisect, gzip, json, math, os, re, threading, time
+import base64, bisect, gzip, hashlib, hmac, json, math, os, re, secrets, threading, time
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 import requests
 import prints
 
@@ -288,6 +288,12 @@ def ride_detail(token, id):
             "climb": r.get("climb", 0), "moving": r.get("moving", 0), "line": r.get("line", ""), "points": points, "photos": shown}
 
 
+try:
+    BED = tuple(float(n) for n in os.environ.get("PRINTER_BED", "256x256").lower().split("x"))      # mm, when there's no printer.3mf
+    assert len(BED) == 2 and min(BED) >= 100
+except (ValueError, AssertionError):
+    BED = (256.0, 256.0)
+signins = {"at": 0, "is": None}
 printing = threading.Lock()
 detailed = []            # the finer outlines, loaded for the first print
 
@@ -305,27 +311,45 @@ def full_routes(rides):
 
 def make_print(token, want):
     """Builds a print from the page's choices. Returns (file, content type, name)."""
-    size = min(260.0, max(80.0, float(want.get("size", 180))))
-    hills = min(2.5, max(.4, float(want.get("hills", 1))))
-    kind, form = want.get("kind"), want.get("form")
+    def number(name, low, high, default=None):
+        v = want.get(name)
+        if v in (None, ""):
+            return default
+        v = float(v)
+        if not math.isfinite(v):
+            raise ValueError
+        return min(high, max(low, v))
+    kind, form, cut = want.get("kind"), want.get("form"), want.get("layout")
+    cut = cut if cut in ("hex", "square") and want.get("style") != "profile" else None
+    keys = bool(cut and want.get("keys"))
+    most = 1500.0 if cut else 600.0
+    width, depth = number("width", 40, most), number("depth", 40, most)
+    long, hill, tile = number("long", 60, most, 400 if cut else 180), number("hill", 1, 150), number("tile", 40, 400, 100)
+    base = max(number("base", 1.2, 20, prints.BASE), 5 if keys else 1.6 if cut else 1.2)
+    printer = prints.settings(os.path.join(STATE, "printer.3mf"))
+    bed = printer[2] if printer else (number("bedx", 100, 1000, BED[0]), number("bedy", 100, 1000, BED[1]))
+    colors = want.get("colors")
+    colors = colors if isinstance(colors, list) and len(colors) == 4 and all(re.fullmatch(r"#[0-9a-fA-F]{6}", str(c)) for c in colors) else None
     if form not in ("preview", "3mf", "stl"):
         raise ValueError
     title, detail, fine = prints.clean(want.get("title", ""), 90), prints.clean(want.get("detail", ""), 90), form != "preview"
     with lock:
         if not detailed:
             detailed.extend(shapes("countries-10m.json"))
+    extra = (0, 0) if cut else (2 * prints.FRAME, 2 * prints.FRAME + (17 if title or detail else 0))
+    scene = None
     if kind == "ride":
         d = ride_detail(token, int(want["id"]))
         if not d:
             raise prints.PrintError("That ride isn't here anymore.")
         spots = d["photos"] if want.get("photos") else []
         if want.get("style") == "profile":
-            parts, info = prints.profile([p[:2] for p in d["points"]], [p["d"] for p in spots if p["d"] is not None], title, detail, size, hills, fine)
+            pieces, info = prints.profile([p[:2] for p in d["points"]], [p["d"] for p in spots if p["d"] is not None], title, detail, width or long, number("height", 35, 400), number("thick", 3, 60, 11), fine)
         else:
             tracks = full_routes([d])
             lats, lons = [p[0] for t in tracks for p in t] or [0], [p[1] for t in tracks for p in t] or [0]
             near = [rings for _, b, rings in detailed if b[0] < max(lons) + 1 and b[2] > min(lons) - 1 and b[1] < max(lats) + 1 and b[3] > min(lats) - 1]
-            parts, info = prints.relief(tracks, [(p["lat"], p["lon"]) for p in spots if p["lat"] is not None], title, detail, size, hills, fine, None, near)
+            scene = prints.Scene(tracks, [(p["lat"], p["lon"]) for p in spots if p["lat"] is not None], long, width, depth, hill, base, None, near, extra=extra)
     elif kind == "country":
         where = str(want["country"])
         ids = {r["id"] for r in ride_list(token) if r["photos"]} if want.get("show") == "photos" else None
@@ -352,16 +376,46 @@ def make_print(token, want):
                     spots.append((p["lat"], p["lon"]))
         lats, lons = [p[0] for t in tracks for p in t], [p[1] for t in tracks for p in t]
         near = [rings for _, b, rings in detailed if b[0] < max(lons) + 1 and b[2] > min(lons) - 1 and b[1] < max(lats) + 1 and b[3] > min(lats) - 1]
-        parts, info = prints.relief(tracks, spots, title, detail, size, hills, fine, outline, near)
-        info["rides"] = len(tracks)
+        scene = prints.Scene(tracks, spots, long, width, depth, hill, base, outline, near, extra=extra)
     else:
         raise ValueError
+    if scene:
+        if cut:
+            pieces, info = prints.tiled(scene, cut, tile, keys, title, detail, fine, bed)
+        else:
+            pieces, info = prints.one_piece(scene, title, detail, fine), {}
+        info.update(hill=round(scene.hill, 1), stretch=scene.stretch, base=base, rides=len(tracks))
     name = re.sub(r"[^\w\- ]+", "", title or "ride").strip()[:60] or "ride"
     if form == "preview":
-        return prints.as_preview(parts, info), "application/octet-stream", name
+        try:
+            plates = prints.pack(pieces, bed)
+            info.update(plates=len(plates), tower=all(t for _, t in plates))
+        except prints.PrintError as e:
+            info["problem"] = str(e)
+        return prints.as_preview(pieces, info), "application/octet-stream", name
     if form == "stl":
-        return prints.as_stl(parts), "model/stl", name + ".stl"
-    return prints.as_3mf(parts, name), "model/3mf", name + ".3mf"
+        if len(pieces) == 1:
+            return prints.as_stl(pieces[0]["parts"]), "model/stl", name + ".stl"
+        return prints.bundle([(f"{p['name']}.stl", prints.as_stl(p["parts"])) for p in pieces]), "application/zip", name + " STL.zip"
+    plates = prints.pack(pieces, bed)
+    if printer or len(plates) == 1:
+        return prints.as_3mf(plates, name, bed, printer, colors), "model/3mf", name + ".3mf"
+    return prints.bundle([(f"{name}, plate {k + 1} of {len(plates)}.3mf", prints.as_3mf([p], name, bed)) for k, p in enumerate(plates)]), "application/zip", name + " plates.zip"
+
+
+def signin():
+    """Which ways to sign in Immich offers."""
+    with lock:
+        if signins["at"] > time.time() - 60:
+            return signins["is"]
+    f = requests.get(IMMICH + "/server/features", timeout=10)
+    c = requests.get(IMMICH + "/server/config", timeout=10)
+    f.raise_for_status(); c.raise_for_status()
+    f, c = f.json(), c.json()
+    found = {"oauth": bool(f.get("oauth")), "password": bool(f.get("passwordLogin", True)), "button": c.get("oauthButtonText") or "Sign in with OAuth"}
+    with lock:
+        signins.update({"at": time.time(), "is": found})
+    return found
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -390,12 +444,69 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def token(self):
+    def cookie(self, name):
         try:
-            c = SimpleCookie(self.headers.get("Cookie", "")).get("immichcyclist")
+            c = SimpleCookie(self.headers.get("Cookie", "")).get(name)
         except Exception:
             return None
         return c.value if c and re.fullmatch(r"[\w\-+/=.]{10,300}", c.value) else None
+
+    def token(self):
+        return self.cookie("immichcyclist")
+
+    def session(self, token):
+        return ("Set-Cookie", f"immichcyclist={token}; Path=/; Max-Age=7776000; HttpOnly; SameSite=Strict{self.secure()}")
+
+    def here(self):
+        """This page's own address, as the browser sees it."""
+        host = self.headers.get("Host", "")
+        if not re.fullmatch(r"[\w.\-]+(:\d+)?|\[[0-9a-fA-F:]+\](:\d+)?", host):
+            raise ValueError
+        return ("https://" if self.headers.get("X-Forwarded-Proto") == "https" else "http://") + host
+
+    def oauth_start(self):
+        """Asks Immich for its provider's sign-in address. The state and verifier stay in this browser until it comes back."""
+        if "application/json" not in self.headers.get("Content-Type", ""):
+            return self.send({"error": "not found"}, 404)
+        try:
+            state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+            r = requests.post(IMMICH + "/oauth/authorize", json={"redirectUri": self.here() + "/oauth", "state": state, "codeChallenge": challenge}, timeout=20)
+            url = r.json().get("url", "") if r.status_code in (200, 201) else ""
+            if not re.match(r"https?://", url):
+                return self.send({"error": "Immich couldn't reach the sign-in service. Check its OAuth settings."}, 502)
+        except requests.RequestException:
+            return self.send({"error": "Immich isn't answering. Check that it's running."}, 502)
+        except (ValueError, AttributeError):
+            return self.send({"error": "That sign-in didn't work. Try again."}, 400)
+        self.send({"url": url}, extra=[("Set-Cookie", f"immichcyclist_oauth={state}.{verifier}; Path=/oauth; Max-Age=600; HttpOnly; SameSite=Lax{self.secure()}")])
+
+    def oauth_finish(self):
+        """The provider sends the browser back here. Immich checks the answer and signs the person in."""
+        def back(problem="", extra=()):
+            self.send(b"", 302, "text/plain", [("Location", "/" + (f"?signin={problem}" if problem else "")), ("Cache-Control", "no-store"),
+                      ("Set-Cookie", "immichcyclist_oauth=; Path=/oauth; Max-Age=0; HttpOnly; SameSite=Lax"), *extra])
+        state, _, verifier = (self.cookie("immichcyclist_oauth") or "").partition(".")
+        given = parse_qs(urlsplit(self.path).query)
+        if not state or not hmac.compare_digest(state.encode(), given.get("state", [""])[0].encode()):
+            return back("expired")
+        if "code" not in given:
+            return back("canceled")
+        try:
+            r = requests.post(IMMICH + "/oauth/callback", json={"url": self.here() + self.path, "state": state, "codeVerifier": verifier}, timeout=30)
+            token = r.json().get("accessToken") if r.status_code in (200, 201) else None
+            if not token:
+                return back("refused")
+            if not load("dashboard.json", {}).get("owner"):
+                return back("empty")
+            if not allowed(token):
+                requests.post(IMMICH + "/auth/logout", headers=auth(token), timeout=10)
+                return back("other")
+        except requests.RequestException:
+            return back("down")
+        except (ValueError, AttributeError):
+            return back("refused")
+        back(extra=[self.session(token)])
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length") or 0)
@@ -412,6 +523,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({}, extra=[("Set-Cookie", "immichcyclist=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
         if self.path == "/api/print":
             return self.make(body)
+        if self.path == "/api/oauth/start":
+            return self.oauth_start()
         if self.path != "/api/login" or "application/json" not in self.headers.get("Content-Type", ""):
             return self.send({"error": "not found"}, 404)
         try:
@@ -436,7 +549,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({"error": "Your rides aren't here yet. Run the dashboard setup again to fetch them from Strava."}, 503)
         if not allowed(token):
             return self.send({"error": "This account isn't the one these rides belong to."}, 403)
-        self.send({}, extra=[("Set-Cookie", f"immichcyclist={token}; Path=/; Max-Age=7776000; HttpOnly; SameSite=Strict{self.secure()}")])
+        self.send({}, extra=[self.session(token)])
 
     def make(self, body):
         token = self.token()
@@ -467,13 +580,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         try:
+            if path == "/oauth":
+                return self.oauth_finish()
+            if path == "/api/signin":
+                return self.send(signin(), extra=[("Cache-Control", "no-store")])
             if not path.startswith("/api/"):
                 return self.static("index.html" if path == "/" else path.lstrip("/"))
             token = self.token()
             if not allowed(token):
                 return self.send({"error": "sign in"}, 401)
             if path == "/api/config":
-                return self.send({"immich": PUBLIC_IMMICH})
+                printer = prints.settings(os.path.join(STATE, "printer.3mf"))
+                return self.send({"immich": PUBLIC_IMMICH, "bed": printer[2] if printer else BED, "project": bool(printer)})
             if path == "/api/rides":
                 return self.send(ride_list(token))
             m = re.fullmatch(r"/api/rides/(\d+)", path)

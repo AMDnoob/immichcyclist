@@ -324,12 +324,12 @@ function home() {
 }
 
 /* The 3D print page is its own file, loaded the first time it's opened. */
-let printPage = null;
+let printPage = null, config = {};
 async function openPrint() {
   stop();
   const subject = ride ? { kind: "ride", ride } : { kind: "country", country: where, rides: visible(), show };
-  try { printPage ||= await import("/print.js?v=3"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
-  printPage.open(subject, { el, num, far, high, day, metric });
+  try { printPage ||= await import("/print.js?v=4"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
+  printPage.open(subject, { el, num, far, high, day, metric, config });
 }
 $("#make").onclick = openPrint;
 
@@ -339,19 +339,40 @@ function route() {
   if (m) openRide(+m[1], m[2] || null); else home();
 }
 
-function signIn() { if (printPage) printPage.close(); $("#app").hidden = true; $("#login").hidden = false; $("#login input").focus(); }
+function signIn() { if (printPage) printPage.close(); $("#app").hidden = true; $("#login").hidden = false; $("#login input").focus(); ways(); }
+
+/* Single sign-on, when Immich is set up for it */
+const problems = {
+  expired: "That sign-in took too long or started in another window. Try again.", canceled: "Sign-in was canceled.",
+  refused: "Immich didn't accept that sign-in. Check its OAuth settings, and that the email matches your Immich account.",
+  other: "That account isn't the one these rides belong to.", empty: "Your rides aren't here yet. Run the dashboard setup again to fetch them from Strava.",
+  down: "Immich isn't answering. Check that it's running." };
+async function ways() {
+  const said = new URLSearchParams(location.search).get("signin");
+  if (said) { $("#login-error").textContent = problems[said] || problems.refused; history.replaceState(null, "", "/" + location.hash); }
+  const w = await fetch("/api/signin").then(r => r.ok ? r.json() : null).catch(() => null);
+  if (!w) return;
+  $("#sso").hidden = !w.oauth; $("#sso").textContent = w.button;
+  $("#by-password").hidden = !w.password;
+}
+$("#sso").onclick = async () => {
+  const b = $("#sso"); b.disabled = true; $("#login-error").textContent = "";
+  try { location.href = (await api("/api/oauth/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).url; }
+  catch (x) { $("#login-error").textContent = x.message; }
+  setTimeout(() => { b.disabled = false; }, 3000);
+};
 
 async function start() {
   try {
     $("#login").hidden = true; $("#app").hidden = false; map.invalidateSize({ animate: false });
     busy("Matching your photos to your rides");
-    [rides, { immich }] = await Promise.all([api("/api/rides"), api("/api/config")]); busy(); drawWhere(); $("#units").textContent = metric ? "Use miles" : "Use kilometers"; drawList(); route();
+    [rides, config] = await Promise.all([api("/api/rides"), api("/api/config")]); immich = config.immich; busy(); drawWhere(); $("#units").textContent = metric ? "Use miles" : "Use kilometers"; drawList(); route();
   } catch (e) { if (e.message !== "signed out") busy(e.message); }
 }
 
 $("#login form").addEventListener("submit", async e => {
   e.preventDefault();
-  const f = e.target, b = f.querySelector("button"); b.disabled = true; $("#login-error").textContent = "";
+  const f = e.target, b = $("#by-password button"); b.disabled = true; $("#login-error").textContent = "";
   try { await api("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: f.email.value, password: f.password.value }) }); f.reset(); start(); }
   catch (x) { $("#login-error").textContent = x.message; }
   b.disabled = false;

@@ -30,6 +30,7 @@ button { cursor: pointer; }
 .main-button:hover { background: #0c2136; }
 .main-button:disabled { opacity: .6; cursor: default; }
 #login .main-button { width: 100%; margin-top: 6px; }
+#login #sso { margin: 0 0 22px; }
 #login-error { color: #a10050; font-weight: 600; min-height: 1.5em; margin: 12px 0 0; }
 
 #app { height: 100%; display: grid; grid-template-columns: 330px minmax(0, 1fr); }
@@ -88,6 +89,12 @@ button { cursor: pointer; }
 #print .row { display: flex; justify-content: space-between; align-items: baseline; }
 #print .slot { display: grid; grid-template-columns: 34px 1fr auto; gap: 10px; align-items: center; padding: 4px 0; }
 #print .slot input { width: 34px; height: 28px; padding: 0; border: 1.5px solid var(--line); border-radius: 4px; background: none; }
+#print .mm { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 4px 0; }
+#print .mm > :last-child { white-space: nowrap; color: var(--slate); }
+#print input[type=number] { width: 92px; padding: 7px 9px; border: 1.5px solid var(--line); border-radius: 4px; font-size: 16px; text-align: right; color: var(--ink); appearance: textfield; }
+#print input[type=number]::placeholder { color: var(--slate); opacity: 1; }
+#print input[type=number]:disabled { background: var(--mist); color: var(--slate); }
+#print input::-webkit-inner-spin-button { display: none; }
 #print .get { display: grid; gap: 8px; margin-top: auto; }
 #print .second { border: 1.5px solid var(--ink); background: none; border-radius: 4px; padding: 10px 16px; font-weight: 650; }
 #print .second:hover { background: var(--mist); }
@@ -160,13 +167,16 @@ button { cursor: pointer; }
 </head>
 <body>
 <div id="login" hidden>
-  <form>
+  <form method="post">
     <svg viewBox="0 0 360 92" aria-hidden="true"><path d="M0 92 40 74l38 6 52-42 30 14 44-50 36 38 28-8 40 40 52 20z" fill="#14304a"/><path d="M160 52 204 2l36 38" fill="none" stroke="#d6006c" stroke-width="5"/></svg>
     <h1>immichcyclist</h1>
     <p class="quiet">Sign in with your Immich account.</p>
+    <button class="main-button" type="button" id="sso" hidden></button>
+    <div id="by-password">
     <label>Email<input name="email" type="email" autocomplete="username" required></label>
     <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
     <button class="main-button">Sign in</button>
+    </div>
     <p id="login-error" role="alert"></p>
   </form>
 </div>
@@ -203,6 +213,6 @@ button { cursor: pointer; }
 </div>
 
 <script src="/leaflet/leaflet.js"></script>
-<script src="/app.js?v=3"></script>
+<script src="/app.js?v=4"></script>
 </body>
 </html>
