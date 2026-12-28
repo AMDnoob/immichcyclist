@@ -249,11 +249,11 @@ def clean(text, most):
     return re.sub(r"\s+", lambda m: " " * min(3, len(m.group())), text).strip()[:most].strip()
 
 
-def lettering(text, cap, most, cell, weight):
-    """Text as a mask, row 0 at the bottom. cap: height of a capital in mm. most: widest allowed, in mm."""
+def lettering(text, cap, most, weight):
+    """Text as smooth outlines in mm, starting at 0 with its baseline at 0: (flat shape, width, height of a capital). most: widest allowed."""
     if not text:
         return None
-    big = 4
+    big, cell = 4, .12
     for _ in range(12):
         px = max(8, round(cap / .7 / cell * big))
         main, other = fonts(px, weight)
@@ -269,26 +269,25 @@ def lettering(text, cap, most, cell, weight):
         d.text((x, px * 1.2), t, font=f, fill=255, anchor="ls")
         x += f.getlength(t)
     im = im.resize((im.width // big, im.height // big), Image.BOX)
-    m = np.asarray(im)[::-1] > 110
-    rows = np.nonzero(m.any(1))[0]
-    return None if not len(rows) else (m, im.height - round(px * 1.2 / big), cap)
+    soft = np.pad(np.asarray(im, float)[::-1], 1)                               # gray edges say where the outline runs between the dots
+    if soft.max() <= 110:
+        return None
+    foot = im.height - px * 1.2 / big
+    shape = as_solid(solid(np.ones((soft.shape[0] - 1, soft.shape[1] - 1), bool), -1, soft, cell, -2.5 * cell, -(foot + .5) * cell)).slice(110).simplify(.012)
+    return shape, im.width * cell - 4 * cell, cap
 
 
-def caption(title, detail, width, y0, z, cell=.2, center=True):
+def caption(title, detail, width, y0, z, center=True):
     """Two lines of raised letters on a strip of the given width. Returns the solid."""
-    grid = np.zeros((round(17 / cell), round(width / cell)), bool)
-    largest = 3.4
+    out, largest = m3.CrossSection(), 3.4
     for text, cap, weight, line in ((title, 6.0, 800, 7.6), (detail, 3.4, 750, 2.4)):
-        got = lettering(text, min(cap, largest if text is detail else cap), width - 10, cell, weight)
-        if not got:
-            continue
-        m, foot, cap = got
-        if text is title:
-            largest = max(2.0, min(3.4, cap * .75))        # the second line never outgrows the first
-        x, y = (grid.shape[1] - m.shape[1]) // 2 if center else round(5 / cell), round(line / cell) - foot
-        a, b = max(0, y), min(grid.shape[0], y + m.shape[0])
-        grid[a:b, max(0, x):max(0, x) + m.shape[1]] |= m[a - y:b - y, :grid.shape[1] - max(0, x)]
-    return solid(untangle(grid), z, z + RAISE, cell, 0, y0) if grid.any() else None
+        got = lettering(text, min(cap, largest if text is detail else cap), width - 10, weight)
+        if got:
+            shape, wide, cap = got
+            if text is title:
+                largest = max(2.0, min(3.4, cap * .75))        # the second line never outgrows the first
+            out = out + shape.translate((max(0, (width - wide) / 2) if center else 5, y0 + line))
+    return None if out.is_empty() else as_mesh(m3.Manifold.extrude(out, RAISE).translate((0, 0, z)), 0)
 
 
 # ---------- relief map ----------
@@ -456,7 +455,7 @@ class Scene:
     # ----- terrain in four colors, with the route as its own piece -----
     def trace(self, lines, fine, wide=None):
         """Lines on the map as a flat shape in map mm, the width of the route."""
-        grid, turn, segs = (.2, 16, set()) if fine else (.5, 8, set())
+        grid, turn, segs = (.2, 16, set()) if fine else (.3, 12, set())
         for t in lines:                                                        # roads ridden many times count once
             q = np.round(np.asarray(t) / grid).astype(int)
             q = q[np.r_[True, (np.diff(q, axis=0) != 0).any(1)]]
@@ -544,10 +543,23 @@ class Scene:
                     self.flags.append({"at": (x, y), "near": at, "name": name, "high": f"{high:,.0f} m" if metric else f"{high * 3.28084:,.0f} ft"})
                     break
 
+    def coast(self, land, x0, y0, cell):
+        """The edge of the land as a smooth line instead of steps along the grid. land: cells, with a few to spare all round."""
+        if land.all():
+            return None
+        soft = np.pad(land.astype(float), 1, mode="edge")
+        soft = (soft[:-1, :-1] + soft[1:, :-1] + soft[:-1, 1:] + soft[1:, 1:]) / 4      # at the cell corners
+        soft = blur(blur(soft))
+        body = solid(np.ones(land.shape, bool), -1, soft, cell, x0, y0)
+        return as_solid(body).slice(.5).simplify(cell * .08)
+
     def carve(self, i, j, nx, ny, cell, edge, fine, inset=0.0):
         """Part of the map: (terrain with slots, [(name, slot, piece)]). edge: the outline to keep, as a flat shape.
         Slots have a flat bottom, so route pieces print standing on the bed and drop straight in."""
-        ground, land = self.ground(i, j, nx, ny, cell)
+        more = 6
+        ground, around = self.ground(i - more, j - more, nx + 2 * more, ny + 2 * more, cell)
+        ground, land = ground[more:-more, more:-more], around[more:-more, more:-more]
+        coast = self.coast(around, (i - more) * cell, (j - more) * cell, cell)
         top, at = self.rise(ground), (cell, i * cell, j * cell)
         gap, keep = self.gap, edge.offset(-max(self.gap / 2, inset), m3.JoinType.Miter)
         route = [(n, c, p) for n, c, g in self.groups(fine) for p in (g ^ keep).decompose() if p.area() > 8]
@@ -571,6 +583,11 @@ class Scene:
         banks = [cells(p.offset(1.4, m3.JoinType.Round)) for _, _, p in route]  # land on both sides, also where the route crosses water
         for b in banks:
             land = land | b
+        if coast is not None:                                                  # the exact edge is cut below, so start a little wider
+            for _ in range(2):
+                q = np.pad(land, 1)
+                land = q[1:-1, 1:-1] | q[:-2, 1:-1] | q[2:, 1:-1] | q[1:-1, :-2] | q[1:-1, 2:]
+            coast = coast + m3.CrossSection.batch_boolean([p.offset(1.2, m3.JoinType.Round) for _, _, p in route], m3.OpType.Add) if route else coast
         road = m3.CrossSection.batch_boolean([p for _, _, p in route], m3.OpType.Add).offset(gap + .9, m3.JoinType.Round) if route else m3.CrossSection()
         for shape, high in self.lakes:                                         # flat blue pieces, level with the shore
             for p in ((shape ^ keep) - road).offset(-.3, m3.JoinType.Round).offset(.3, m3.JoinType.Round).decompose():
@@ -579,6 +596,8 @@ class Scene:
                 inside, level = cells(p.offset(.5, m3.JoinType.Round)), float(self.rise(np.float64(high)))
                 top[corners(inside)] = level
                 land = land | inside
+                if coast is not None:
+                    coast = coast + p.offset(.5, m3.JoinType.Round)
                 low = max(self.base, level - 1.6)
                 slots.append(m3.Manifold.extrude(p.offset(gap, m3.JoinType.Round), 1000).translate((0, 0, low)))
                 pieces.append(("Lake", 9, m3.Manifold.extrude(p, level - low).translate((0, 0, low))))
@@ -592,7 +611,7 @@ class Scene:
         body = solid(untangle(land), self.base, top, *at)
         if body is None:
             return None, []
-        body = as_solid(body) ^ m3.Manifold.extrude(edge, 1000)
+        body = as_solid(body) ^ m3.Manifold.extrude(edge if coast is None else edge ^ coast, 1000)
         bumps = m3.CrossSection.batch_boolean([m3.CrossSection.circle(self.bulge, 32).translate(tuple(p)) for p in self.spots], m3.OpType.Add) if self.spots else None
         for (name, slot, p), bank in zip(route, banks):
             under = top[corners(cells(p))]
@@ -610,7 +629,7 @@ class Scene:
     def layers(self, body, fine):
         """The terrain cut into its colors: [(name, slot, mesh)]. The cuts are level, so a print changes color only a few times."""
         names = ["Lowland", "Hills", "Peaks"] if self.sea else ["Lowland", "Hills", "Mountains", "Peaks"]
-        body = body.simplify(.012) if fine else body
+        body = body.simplify(.012 if fine else .03)
         out, low = [], None
         for k, name in enumerate(names):
             part = body if low is None else body.trim_by_plane((0, 0, 1), low)
@@ -672,27 +691,25 @@ def strips(solids, where, at):
 
 
 def nameplate(title, detail, w, at, lift, fine):
-    parts = [("Plaque", 6, plate(w, PLAQUE, 0, 2.4, 2.0)), ("Lettering", 7, caption(title, detail, w, -.3, 2.4, .2 if fine else .3))]
+    parts = [("Plaque", 6, plate(w, PLAQUE, 0, 2.4, 2.0)), ("Lettering", 7, caption(title, detail, w, -.3, 2.4))]
     return {"name": "Title plaque", "glue": True, "at": at, "lift": lift, "parts": [p for p in parts if p[2] is not None]}
 
 
 def flags(scene, at, fine):
     """Pass flags. They print lying flat, then stand in holes beside the route."""
-    out, cell = [], .2 if fine else .3
+    out = []
     for f in scene.flags:
         if "low" not in f:
             continue
-        lines = [lettering(t, cap, 40, cell, 800) for t, cap in ((f["name"], 3.6), (f["high"], 3.2))]
+        lines = [lettering(t, cap, 40, 800) for t, cap in ((f["name"], 3.6), (f["high"], 3.2))]
         lines = [q for q in lines if q]
-        w = max(12.0, max(q[0].shape[1] for q in lines) * cell + 2.5)
+        w = max(12.0, max(q[1] for q in lines) + 2.8)
         h, pole = 11.4, f["deep"] + 11
-        grid = np.zeros((round(h / cell), round(w / cell)), bool)
-        for (m, foot, _), y in zip(lines, (6.3, 1.7)):
-            x0, y0 = round(1.4 / cell), round(y / cell) - foot
-            a, b = max(0, y0), min(grid.shape[0], y0 + m.shape[0])
-            grid[a:b, x0:x0 + m.shape[1]] |= m[a - y0:b - y0, :grid.shape[1] - x0]
+        words = m3.CrossSection()
+        for (shape, _, _), y in zip(lines, (6.3, 1.7)):
+            words = words + shape.translate((1.4, pole + y))
         stick = m3.Manifold.cube((2, pole + h, 1.6)).translate((-1, 0, 0)) + m3.Manifold.cube((w, h, 1.6)).translate((0, pole, 0))
-        parts = [("Flags", 6, as_mesh(stick)), ("Lettering", 7, solid(untangle(grid), 1.6, 2.2, cell, 0, pole))]
+        parts = [("Flags", 6, as_mesh(stick)), ("Lettering", 7, as_mesh(m3.Manifold.extrude(words, .6).translate((0, 0, 1.6)), 0))]
         out.append({"name": f"Flag, {f['name']}", "glue": True, "stand": True, "at": (at[0] + f["at"][0], at[1] + f["at"][1] + .8), "lift": f["low"], "parts": [p for p in parts if p[2] is not None]})
     return out
 
@@ -732,13 +749,11 @@ def fit_test(magnet, fine=True):
     strip = m3.CrossSection.batch_boolean(step + [m3.CrossSection.circle(1.9, 48).translate(wave[8])], m3.OpType.Add)
     slots = [m3.Manifold.extrude(strip.offset(g, m3.JoinType.Round), 9).translate((7 + 11 * k, 12.5, 1.4)) for k, g in enumerate(gaps)]
     block = m3.Manifold.cube((58, 36, 4.8)) - m3.Manifold.batch_boolean(slots, m3.OpType.Add)
-    marks = np.zeros((round(12 / .2), round(58 / .2)), bool)
+    marks = m3.CrossSection()
     for k, g in enumerate(gaps):
-        m, foot, _ = lettering(f"{g:.2f}".rstrip("0"), 3.8, 10, .2, 800)
-        x, y = round((7 + 11 * k) / .2) - m.shape[1] // 2, round(3 / .2) - foot
-        a = max(0, y)
-        marks[a:y + m.shape[0], x:x + m.shape[1]] |= m[a - y:]
-    out = [{"name": "Slots", "at": (0, 0), "parts": [("Test pieces", 1, as_mesh(block)), ("Lettering", 1, solid(untangle(marks), 4.8, 5.4, .2))]},
+        shape, wide, _ = lettering(f"{g:.2f}".rstrip("0"), 3.8, 10, 800)
+        marks = marks + shape.translate((7 + 11 * k - wide / 2, 3))
+    out = [{"name": "Slots", "at": (0, 0), "parts": [("Test pieces", 1, as_mesh(block)), ("Lettering", 1, as_mesh(m3.Manifold.extrude(marks, .6).translate((0, 0, 4.8)), 0))]},
            {"name": "Strip", "at": (62, 12), "parts": [("Test pieces", 1, as_mesh(m3.Manifold.extrude(strip, 4.4).translate((2, 1, 0))))]}]
     for k in (0, 1):
         half = m3.Manifold.cube((14, 19, 4.2)) - m3.Manifold.extrude(m3.CrossSection([KEY]).offset(.12, m3.JoinType.Miter).rotate(90).translate((14 if k == 0 else 0, 9.5)), 3.3).translate((0, 0, -.2))
@@ -755,7 +770,7 @@ def fit_test(magnet, fine=True):
 def glued(scene, title, detail, fine, mount=None, magnet=(6, 3)):
     """The whole map as one framed print, with the route and title as pieces to glue in."""
     big = max(scene.W, scene.D)
-    cell = max(.3, big / 700) if fine else big / 260
+    cell = max(.3, big / 700) if fine else max(.35, big / 420)
     nx, ny = max(2, round(scene.W / cell)), max(2, round(scene.D / cell))
     named, m = bool(title or detail), FRAME
     y = m + (STRIP if named else 0)
@@ -776,13 +791,13 @@ def glued(scene, title, detail, fine, mount=None, magnet=(6, 3)):
 
 def one_piece(scene, title, detail, fine, mount=None, magnet=(6, 3)):
     """The whole map as a single framed print."""
-    cell = max(.3, max(scene.W, scene.D) / 700) if fine else max(scene.W, scene.D) / 260
+    cell = max(.3, max(scene.W, scene.D) / 700) if fine else max(.35, max(scene.W, scene.D) / 420)
     nx, ny = max(2, round(scene.W / cell)), max(2, round(scene.D / cell))
     strip, m = 17 if title or detail else 0, FRAME
     base, holes = plate(scene.W + 2 * m, scene.D + 2 * m + strip, 0, scene.base), mounts(mount, scene.W + 2 * m, scene.D + 2 * m + strip, magnet)
     parts = [("Base", as_mesh(as_solid(base) - m3.Manifold.batch_boolean(holes, m3.OpType.Add)) if holes else base)]
     parts += [(n, shift(trim(s) if fine else s, m, m + strip)) for n, s in scene.window(0, 0, nx, ny, cell, True).items()]
-    parts.append(("Lettering", caption(title, detail, scene.W + 2 * m, 1.5, scene.base, .2 if fine else .3)))
+    parts.append(("Lettering", caption(title, detail, scene.W + 2 * m, 1.5, scene.base)))
     return [{"name": title or "Map", "parts": [(n, SLOTS[n], s) for n, s in parts if s is not None], "at": (0, 0)}]
 
 
@@ -899,7 +914,7 @@ def tiled(scene, shape, tile, keys, title, detail, fine, bed, glue=False, mount=
     ground, land = scene.ground(math.floor(corner[0] / rough), math.floor(corner[1] / rough), *(int(n) + 1 for n in (far - corner) / rough), rough)
     if land.any():
         scene.measure(ground[corners(land)])
-    cell = .35 if fine else max(.8, max(scene.W, scene.D) / 300)
+    cell = .35 if fine else max(.5, max(scene.W, scene.D) / 460)
     play = .1 if fine else .5                                                  # trimmed off each side, so tiles slide together
     pocket = {k: [] for k in range(len(spots))}
     if keys and fine:
@@ -942,7 +957,7 @@ def tiled(scene, shape, tile, keys, title, detail, fine, bed, glue=False, mount=
     elif title or detail:
         w = min(bed[0] - 20, 180, max(90, scene.W))
         pieces.append({"name": "Name plate", "at": ((scene.W - w) / 2, front), "parts": [
-            ("Base", 1, plate(w, 20, 0, scene.base)), ("Lettering", 4, caption(title, detail, w, 1.5, scene.base, .2 if fine else .3))]})
+            ("Base", 1, plate(w, 20, 0, scene.base)), ("Lettering", 4, caption(title, detail, w, 1.5, scene.base))]})
         pieces[-1]["parts"] = [p for p in pieces[-1]["parts"] if p[2] is not None]
     if keys:
         one = m3.Manifold.extrude(m3.CrossSection([KEY]).offset(-.05, m3.JoinType.Miter), 2.8)
@@ -983,7 +998,7 @@ def profile(points, photo_d, title, detail, size, height, deep, fine):
              ("Climbs, 3 to 6%", 2, solid(some, deep, deep + .8, cell)),
              ("Climbs, 6% and up", 3, solid(steep, deep, deep + .8, cell)),
              ("Photo spots", 4, solid(marks, deep, deep + 1.4, cell)),
-             ("Lettering", 4, caption(title, detail, size, 1.2, deep, .2 if fine else .3, center=False))]
+             ("Lettering", 4, caption(title, detail, size, 1.2, deep, center=False))]
     parts = [(n, k, trim(m) if fine else m) for n, k, m in parts if m is not None]
     return [{"name": title or "Stage profile", "parts": [p for p in parts if p[2] is not None], "at": (0, 0)}], {"hill": round(height, 1), "stands": True}
 

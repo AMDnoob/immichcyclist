@@ -750,9 +750,9 @@ class Handler(BaseHTTPRequestHandler):
     def send(self, body, code=200, kind="application/json", extra=(), packed=False):
         if not isinstance(body, bytes):
             body = json.dumps(body, separators=(",", ":")).encode()
-        zipped = not packed and len(body) > 1500 and kind.split(";")[0] in ("application/json", "text/html", "text/css", "text/javascript") and "gzip" in self.headers.get("Accept-Encoding", "")
+        zipped = not packed and len(body) > 1500 and kind.split(";")[0] in ("application/octet-stream", "application/json", "text/html", "text/css", "text/javascript") and "gzip" in self.headers.get("Accept-Encoding", "")
         if zipped:
-            body = gzip.compress(body, 5)
+            body = gzip.compress(body, 5 if len(body) < 1_000_000 else 2)
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))

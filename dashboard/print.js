@@ -184,7 +184,7 @@ async function preview() {
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(data, at, p.corners * 3), 3)); at += p.corners * 12;
     g.setIndex(new THREE.BufferAttribute(new Uint32Array(data, at, p.triangles * 3), 1)); at += p.triangles * 12;
-    const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: tints[p.slot], roughness: .85, flatShading: true }));
+    const m = new THREE.Mesh(soften(g), new THREE.MeshStandardMaterial({ color: tints[p.slot], roughness: .85 }));
     m.userData.slot = p.slot;
     model.add(m);
   }
@@ -217,6 +217,32 @@ async function preview() {
   box.querySelector("#credit").hidden = !head.source;
   note(head.problem || (head.tower === false ? "This fills the bed, so there's no room for a prime tower. It's turned off in the file." : ""));
   draw();
+}
+
+// Smooth shading over gentle bends, with walls and edges kept crisp
+function soften(g) {
+  const P = g.attributes.position.array, I = g.index.array, n = I.length / 3, N = new Float32Array(n * 3), count = new Uint32Array(P.length / 3 + 1);
+  for (let t = 0; t < n; t++) {
+    const a = I[t * 3] * 3, b = I[t * 3 + 1] * 3, c = I[t * 3 + 2] * 3, ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2], vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2];
+    N[t * 3] = uy * vz - uz * vy; N[t * 3 + 1] = uz * vx - ux * vz; N[t * 3 + 2] = ux * vy - uy * vx;      // longer for bigger triangles, so they count for more
+    for (let k = 0; k < 3; k++) count[I[t * 3 + k] + 1]++;
+  }
+  for (let k = 1; k < count.length; k++) count[k] += count[k - 1];
+  const faces = new Uint32Array(I.length), next = count.slice(), size = t => Math.hypot(N[t * 3], N[t * 3 + 1], N[t * 3 + 2]) || 1e-12, long = Float32Array.from({ length: n }, (_, t) => size(t));
+  for (let t = 0; t < n; t++) for (let k = 0; k < 3; k++) faces[next[I[t * 3 + k]]++] = t;
+  const at = new Float32Array(I.length * 3), out = new Float32Array(I.length * 3);
+  for (let t = 0, w = 0; t < n; t++) for (let k = 0; k < 3; k++, w += 3) {
+    const v = I[t * 3 + k]; let x = 0, y = 0, z = 0;
+    for (let f = count[v]; f < count[v + 1]; f++) {
+      const o = faces[f];
+      if ((N[t * 3] * N[o * 3] + N[t * 3 + 1] * N[o * 3 + 1] + N[t * 3 + 2] * N[o * 3 + 2]) > .6 * long[t] * long[o]) { x += N[o * 3]; y += N[o * 3 + 1]; z += N[o * 3 + 2]; }
+    }
+    const l = Math.hypot(x, y, z) || 1;
+    at[w] = P[v * 3]; at[w + 1] = P[v * 3 + 1]; at[w + 2] = P[v * 3 + 2]; out[w] = x / l; out[w + 1] = y / l; out[w + 2] = z / l;
+  }
+  const s = new THREE.BufferGeometry();
+  s.setAttribute("position", new THREE.BufferAttribute(at, 3)); s.setAttribute("normal", new THREE.BufferAttribute(out, 3));
+  return s;
 }
 
 const mm = v => String(Math.round(v * 10) / 10);

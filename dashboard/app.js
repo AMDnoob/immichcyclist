@@ -377,7 +377,7 @@ let printPage = null, config = {};
 async function openPrint() {
   stop();
   const subject = ride ? { kind: "ride", ride } : { kind: "country", country: where, rides: visible(), show };
-  try { printPage ||= await import("/print.js?v=8"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
+  try { printPage ||= await import("/print.js?v=9"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
   printPage.open(subject, { el, num, far, high, day, metric, config, the, country: ride && (rides.find(r => r.id === ride.id) || {}).country });
 }
 $("#make").onclick = openPrint;
