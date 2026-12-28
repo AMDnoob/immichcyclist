@@ -5,6 +5,7 @@ A dashboard that pulls your rides from Strava and shows them on a map with the m
 - **Stage profiles.** Each ride gets an elevation profile with your photos pinned where you took them. Move along it to follow the ride, or play the photos in order.
 - **All your rides on one map**, with search and grouping by year or country.
 - **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Terrain comes in four colors, with the route and a title plaque to glue in. Downloads are 3MF files with the colors set, or one-color STL files.
+- **Friends.** Rides are tagged with the people Immich recognizes in their photos. Add or remove friends yourself, and filter rides by who was there.
 - **Public country pages.** Share a country's rides with a link. Other riders can download routes as GPX, take just a part, or plan a new route on the roads you've ridden.
 - **Locations for camera photos.** Photos without GPS get one from your position on the ride at that moment. Photos that already have a location are never changed.
 
@@ -80,6 +81,12 @@ Nothing is public until you publish. What a page leaves out:
 Check the preview anyway. A place you started from fewer than five times is only hidden on the rides that started or finished there. **Stop sharing** removes the page and its link, but can't recall files people already downloaded.
 
 The route planner joins rides wherever they come within about 18 meters, so it can mistake a bridge for a junction. It only knows roads you've ridden, not closures or one-way rules.
+
+## Friends
+
+Name people in Immich, and any ride with a photo of them is tagged by itself. Open a ride and choose **Edit friends** to add someone, remove someone, or say which name is you. A photo only counts if it was taken during the ride.
+
+Tags stay in `shares/friends.json`. They aren't sent to Strava, and public pages never include them.
 
 ## Privacy
 

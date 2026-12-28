@@ -51,7 +51,8 @@ export function open(what, helpers) {
   form.append(el("fieldset", { className: "map" }, el("legend", { textContent: "Layout" }),
     pick("layout", "one", "One piece", true), pick("layout", "hex", "Hexagon tiles", false), pick("layout", "square", "Square tiles", false),
     group("tiles", size("tile", "Tile width, flat to flat", 40, 400, 100),
-      el("label", { className: "pick" }, el("input", { type: "checkbox", name: "keys", checked: true }), "Hidden keys to line up the tiles (plate at least 5 mm)"))));
+      el("label", { className: "pick" }, el("input", { type: "checkbox", name: "keys", checked: true }), "Hidden keys to line up the tiles (plate at least 5 mm)"),
+      el("p", { className: "small", textContent: "The keys are small bow ties that print with the tiles. Lay them on the table, then lower the tiles over them. Each one sits in pockets under two neighboring tiles, so nothing shows from above. Tile numbers are underneath too." }))));
   form.append(el("fieldset", {}, el("legend", { textContent: "Size" }),
     group("map", size("long", "Longest side", 60, 1500, 180), size("width", "Width", 40, 1500, null), size("depth", "Depth", 40, 1500, null),
       size("hill", "Tallest hill", 1, 150, null), size("base", "Plate under the land", 1.2, 20, null),

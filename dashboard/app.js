@@ -2,7 +2,7 @@
 const $ = s => document.querySelector(s);
 const NS = "http://www.w3.org/2000/svg";
 let rides = [], ride = null, at = -1, show = "photos", playing = null, plot = null;
-let metric = false, byCountry = false, where = "", immich = "";
+let metric = false, byCountry = false, where = "", mate = "", immich = "";
 try { metric = localStorage.getItem("units") === "km"; byCountry = localStorage.getItem("group") === "country"; } catch {}
 
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
@@ -57,7 +57,7 @@ function fit(layer) { const b = layer.getBounds(); if (b.isValid()) map.fitBound
 /* ---------- ride list ---------- */
 function visible() {
   const q = $("#search").value.trim().toLowerCase();
-  return rides.filter(r => (show === "all" || r.photos) && (!where || r.country === where) && (!q || r.name.toLowerCase().includes(q) || r.country.toLowerCase().includes(q) || day(r.local, { month: "long", day: "numeric", year: "numeric" }).toLowerCase().includes(q)));
+  return rides.filter(r => (show === "all" || r.photos) && (!where || r.country === where) && (!mate || r.with.some(f => f.name === mate)) && (!q || r.name.toLowerCase().includes(q) || r.country.toLowerCase().includes(q) || r.with.some(f => f.name.toLowerCase().includes(q)) || day(r.local, { month: "long", day: "numeric", year: "numeric" }).toLowerCase().includes(q)));
 }
 
 function sketch(s) {
@@ -76,7 +76,16 @@ function tallies() {                       // countries with rides in the curren
   return [...n].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
 }
 
+function drawMates() {                     // friends on the rides in this view, most rides first
+  const n = new Map(), s = $("#mate");
+  for (const r of rides) if ((show === "all" || r.photos) && (!where || r.country === where)) for (const f of r.with) n.set(f.name, (n.get(f.name) || 0) + 1);
+  if (mate && !n.has(mate)) mate = "";
+  s.replaceChildren(el("option", { value: "", textContent: "With anyone" }), ...[...n].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([f, c]) => el("option", { value: f, textContent: "With " + f + " (" + num(c) + ")" })));
+  s.value = mate; s.hidden = !n.size;
+}
+
 function drawWhere() {
+  drawMates();
   const s = $("#where"), all = tallies();
   if (where && !all.some(c => c[0] === where)) where = "";
   s.replaceChildren(el("option", { value: "", textContent: "All countries" }), ...all.map(([c, n]) => el("option", { value: c, textContent: c + " (" + num(n) + ")" })));
@@ -101,7 +110,7 @@ function drawList() {
       box.append(li);
     }
     const b = el("button", {}, sketch(r.line), el("span", {}, el("strong", { textContent: r.name }),
-      el("span", { className: "sub" }, el("span", { textContent: day(r.local, byCountry ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", day: "numeric" }) + ", " + far(r.dist) }), r.photos ? el("span", { textContent: count(r.photos) }) : "")));
+      el("span", { className: "sub" }, el("span", { textContent: day(r.local, byCountry ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", day: "numeric" }) + ", " + far(r.dist) }), r.photos ? el("span", { textContent: count(r.photos) }) : ""), r.with.length ? el("span", { className: "sub", textContent: "With " + several(r.with.map(f => f.name)) }) : ""));
     if (ride && ride.id === r.id) b.setAttribute("aria-current", "true");
     b.onclick = () => { location.hash = "ride/" + r.id; };
     box.append(el("li", {}, b));
@@ -110,28 +119,67 @@ function drawList() {
   if (!list.length) box.append(el("li", { className: "empty", textContent: $("#search").value ? "No rides match that search." : "No rides with photos yet. Choose All rides to see the rest." }));
 }
 
+const several = n => n.length < 3 ? n.join(" and ") : n.length < 5 ? n.slice(0, -1).join(", ") + " and " + n[n.length - 1] : n.slice(0, 3).join(", ") + " and " + (n.length - 3) + " more";
 const the = c => /^(United|Netherlands|Philippines|Czech|Dominican|Bahamas)/.test(c) ? "the " + c : c;
 
 function heading() {
   const h = $("#title h2"), p = $("#title p"), f = $("#facts");
   f.replaceChildren();
-  $("#make").hidden = !(ride ? ride.points.length > 1 || ride.line : where && where !== "Virtual rides" && visible().some(r => r.line));
-  $("#share").hidden = !!ride || !where || where === "Virtual rides";
+  $("#make").hidden = !(ride ? ride.points.length > 1 || ride.line : where && where !== "Virtual rides" && visible().some(r => r.line) && !mate);
+  $("#share").hidden = !!ride || !!mate || !where || where === "Virtual rides";
   if (!ride) {
     const v = visible();
     const kind = show === "all" ? "Every ride" : "Rides with photos";
     h.textContent = !where ? kind : where === "Virtual rides" ? where : kind + " in " + the(where);
+    if (mate) h.textContent += " with " + mate;
+    $("#with").hidden = true;
     p.textContent = "Pick a ride from the list or the map.";
     fact("Rides", num(v.length)); fact("Distance", metric ? num(v.reduce((a, r) => a + r.dist, 0) / 1000) + " km" : num(v.reduce((a, r) => a + r.dist, 0) / 1609.344) + " mi"); fact("Photos", num(v.reduce((a, r) => a + r.photos, 0)));
     return;
   }
-  h.textContent = ride.name;
+  h.textContent = ride.name; drawWith();
   p.textContent = day(ride.local, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
   const c = (rides.find(r => r.id === ride.id) || {}).country; if (c && c !== "Virtual rides") p.textContent += " in " + the(c);
   fact("Distance", far(ride.dist)); fact("Climbed", high(ride.climb)); fact("Moving", span(ride.moving)); fact("Photos", num(ride.photos.length));
   function fact(k, v) { f.append(el("div", {}, el("dt", { textContent: k }), el("dd", { textContent: v }))); }
 }
 function fact(k, v) { $("#facts").append(el("div", {}, el("dt", { textContent: k }), el("dd", { textContent: v }))); }
+
+/* ---------- friends on a ride ---------- */
+let known = null, tagging = false;
+function drawWith(message = "") {
+  const box = $("#with"), r = rides.find(x => x.id === ride.id); if (!r) return;
+  box.hidden = false; box.replaceChildren();
+  if (!tagging) {
+    if (r.with.length) box.append(el("span", { textContent: "With " + several(r.with.map(f => f.name)) }));
+    return box.append(el("button", { className: "link", type: "button", textContent: r.with.length ? "Edit friends" : "Tag friends", onclick: startTagging }));
+  }
+  for (const f of r.with) box.append(el("span", { className: "mate" }, f.name, f.photos ? el("small", { textContent: f.photos === 1 ? "in 1 photo" : "in " + num(f.photos) + " photos" }) : "",
+    f.photos ? el("button", { type: "button", className: "link", textContent: "This is me", onclick: () => tag("me", f.name) }) : "",
+    el("button", { type: "button", title: "Remove " + f.name, textContent: "\u00d7", onclick: () => tag("remove", f.name) })));
+  const input = el("input", { type: "text", maxLength: 60, placeholder: "Friend's name", autocomplete: "off" }), names = el("datalist", { id: "names" });
+  input.setAttribute("list", "names"); input.setAttribute("aria-label", "Friend's name");
+  names.append(...(known ? known.names : []).filter(n => !r.with.some(f => f.name === n)).map(n => el("option", { value: n })));
+  const add = el("form", {}, input, names, el("button", { type: "submit", className: "add", textContent: "Add" }), el("button", { type: "button", className: "link", textContent: "Done", onclick: () => { tagging = false; drawWith(); resize(); } }));
+  add.onsubmit = e => { e.preventDefault(); if (input.value.trim()) tag("add", input.value); };
+  box.append(add, el("span", { id: "tagged", role: "status", textContent: message }));
+  if (known) for (const n of known.me) box.append(el("button", { type: "button", className: "link", textContent: n + " isn't me", onclick: () => tag("notme", n) }));
+  if (matchMedia("(hover: hover)").matches) input.focus();
+}
+const resize = () => { map.invalidateSize({ animate: false }); if (ride) drawProfile(); };
+async function startTagging() {
+  tagging = true; drawWith(); resize();
+  try { known = await api("/api/friends"); if (ride && tagging) drawWith(); } catch {}
+}
+async function tag(what, name) {
+  const id = ride.id;
+  try {
+    const now = await api("/api/friends", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ride: id, do: what, name }) });
+    if (Array.isArray(now)) rides.find(r => r.id === id).with = now; else for (const r of rides) r.with = now[r.id] || [];
+    known = await api("/api/friends").catch(() => known);
+    drawWhere(); drawList(); if (ride && ride.id === id) { drawWith(); resize(); }
+  } catch (e) { if (ride) drawWith(e.message); }
+}
 
 /* ---------- one ride ---------- */
 function whereIs(p) { return p.lat != null ? [p.lat, p.lon] : p.d != null && ride.points.length ? pointAt(p.d).slice(2, 4) : null; }
@@ -149,7 +197,7 @@ async function openRide(id, photo) {
     busy("Loading the ride");
     let d;
     try { d = await api("/api/rides/" + id); } catch (e) { return busy(e.message); }
-    ride = d; at = -1;
+    ride = d; at = -1; tagging = false;
     $("#app").classList.add("open");
     heading(); drawList(); busy();
     $("#profile").hidden = false;
@@ -329,7 +377,7 @@ let printPage = null, config = {};
 async function openPrint() {
   stop();
   const subject = ride ? { kind: "ride", ride } : { kind: "country", country: where, rides: visible(), show };
-  try { printPage ||= await import("/print.js?v=5"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
+  try { printPage ||= await import("/print.js?v=6"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
   printPage.open(subject, { el, num, far, high, day, metric, config });
 }
 $("#make").onclick = openPrint;
@@ -389,6 +437,7 @@ $("#logout").onclick = async () => { await api("/api/logout", { method: "POST" }
 $("#back").onclick = () => { location.hash = ""; };
 $("#side h1").onclick = () => { location.hash = ""; };
 $("#search").oninput = refresh;
+$("#mate").onchange = e => { mate = e.target.value; if (ride) location.hash = ""; else refresh(); };
 $("#where").onchange = e => { where = e.target.value; if (ride) location.hash = ""; else refresh(); };
 $("#group").onclick = () => { byCountry = !byCountry; try { localStorage.setItem("group", byCountry ? "country" : "year"); } catch {} drawWhere(); drawList(); };
 for (const b of document.querySelectorAll(".which button")) b.onclick = () => {

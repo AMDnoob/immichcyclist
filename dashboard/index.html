@@ -40,7 +40,7 @@ button { cursor: pointer; }
 #search { width: 100%; padding: 9px 11px; border: 1.5px solid var(--line); border-radius: 4px; background: var(--white); font-size: 16px; }
 .which { display: flex; gap: 18px; margin-top: 12px; }
 .which button { border: 0; background: none; padding: 4px 0; font-weight: 600; color: var(--slate); border-bottom: 3px solid transparent; }
-#where { width: 100%; margin-top: 12px; padding: 8px 9px; border: 1.5px solid var(--line); border-radius: 4px; background: var(--white); }
+#where, #mate { width: 100%; margin-top: 12px; padding: 8px 9px; border: 1.5px solid var(--line); border-radius: 4px; background: var(--white); }
 .which button[aria-pressed=true] { color: var(--ink); border-bottom-color: var(--route); }
 #rides { overflow-y: auto; flex: 1; margin: 0; padding: 0 0 20px; list-style: none; }
 #rides .year button { display: flex; justify-content: space-between; align-items: baseline; padding: 0; font: inherit; background: none; }
@@ -62,6 +62,16 @@ button { cursor: pointer; }
 #title { padding: 16px 24px 14px; background: var(--white); border-bottom: 1px solid var(--line); display: flex; gap: 8px 32px; align-items: end; justify-content: space-between; flex-wrap: wrap; }
 #title h2 { margin: 0; font-size: 27px; line-height: 1.15; font-weight: 850; letter-spacing: -.015em; text-wrap: balance; }
 #title p { margin: 3px 0 0; color: var(--slate); }
+#with { margin-top: 5px; display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; max-width: 720px; }
+#with .mate { display: inline-flex; align-items: center; gap: 8px; background: var(--mist); border-radius: 4px; padding: 3px 4px 3px 10px; font-weight: 650; }
+#with .mate small { font-weight: 400; font-size: 13px; color: var(--slate); }
+#with .mate .link { font-size: 13px; padding: 0; }
+#with .mate button:last-child { border: 0; background: none; width: 28px; height: 28px; border-radius: 4px; font-size: 19px; line-height: 1; }
+#with .mate button:last-child:hover { background: var(--white); }
+#with form { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; }
+#with input { width: 170px; padding: 6px 9px; border: 1.5px solid var(--line); border-radius: 4px; font-size: 16px; background: var(--white); }
+#with .add { border: 1.5px solid var(--ink); background: none; border-radius: 4px; padding: 5.5px 13px; font-weight: 650; }
+#with .add:hover { background: var(--mist); }
 #facts { display: flex; gap: 26px; margin: 0; }
 #facts div { display: flex; flex-direction: column-reverse; }
 #facts dt { font-size: 13.5px; color: var(--slate); }
@@ -224,13 +234,14 @@ button { cursor: pointer; }
         <button data-show="all" aria-pressed="false">All rides</button>
       </div>
       <select id="where" aria-label="Country"></select>
+      <select id="mate" aria-label="Friend" hidden></select>
     </header>
     <ul id="rides"></ul>
     <footer><button class="link" id="group"></button><button class="link" id="units"></button><button class="link" id="logout">Sign out</button></footer>
   </nav>
   <main id="main">
     <div id="title">
-      <div><button class="link" id="back">All rides</button><h2></h2><p></p></div>
+      <div><button class="link" id="back">All rides</button><h2></h2><p></p><div id="with" hidden></div></div>
       <div id="sum"><dl id="facts"></dl><span id="do"><button id="share" hidden>Share this country</button><button id="make" hidden>Make a 3D print</button></span></div>
     </div>
     <div id="stage">
@@ -246,6 +257,6 @@ button { cursor: pointer; }
 </div>
 
 <script src="/leaflet/leaflet.js"></script>
-<script src="/app.js?v=7"></script>
+<script src="/app.js?v=8"></script>
 </body>
 </html>

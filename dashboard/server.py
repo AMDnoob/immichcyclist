@@ -9,7 +9,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 import requests
-import prints, shares
+import friends, prints, shares
 
 IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").rstrip("/") + "/api"
 STATE = os.environ.get("STATE_DIR", "/state")
@@ -76,7 +76,7 @@ def allowed(token):
 def fetch_photos(token):
     clocks, out, page = load("dashboard.json", {}).get("clocks", []), [], 1
     while page:
-        r = requests.post(IMMICH + "/search/metadata", headers=auth(token), json={"withExif": True, "size": 1000, "page": page}, timeout=120)
+        r = requests.post(IMMICH + "/search/metadata", headers=auth(token), json={"withExif": True, "withPeople": True, "size": 1000, "page": page}, timeout=120)
         r.raise_for_status()
         a = r.json()["assets"]
         for x in a["items"]:
@@ -89,7 +89,8 @@ def fetch_photos(token):
                     when += add
             base, ext = os.path.splitext(x["originalFileName"])
             out.append({"id": x["id"], "when": when, "lat": e.get("latitude"), "lon": e.get("longitude"), "video": x["type"] == "VIDEO",
-                        "base": base.lower(), "raw": ext.lower() in RAW, "camera": e.get("model") or ""})
+                        "base": base.lower(), "raw": ext.lower() in RAW, "camera": e.get("model") or "",
+                        "people": sorted({friends.tidy(q["name"]) for q in x.get("people") or [] if q.get("name") and not q.get("isHidden")})})
         page = int(a["nextPage"]) if a.get("nextPage") else None
     jpgs = {}
     for p in out:
@@ -223,16 +224,35 @@ def rides_sorted():
 
 
 def ride_list(token):
-    rides, count = rides_sorted(), {}
+    rides, count, seen, saved = rides_sorted(), {}, {}, friends.load()
     starts = [r["start"] for r in rides]
     for p in all_photos(token):
         k = bisect.bisect_right(starts, p["when"])
         for r in reversed(rides[max(0, k - 4):k]):
             if p["when"] <= r["end"]:
                 count[r["id"]] = count.get(r["id"], 0) + 1
+                for name in p["people"]:
+                    faces = seen.setdefault(r["id"], {})
+                    faces[name] = faces.get(name, 0) + 1
                 break
     return [{"id": r["id"], "name": r["name"], "type": r["type"], "local": r.get("local"), "dist": r.get("dist", 0), "climb": r.get("climb", 0),
-             "moving": r.get("moving", 0), "line": r.get("line", ""), "photos": count.get(r["id"], 0), "country": places.get(r["id"], "")} for r in reversed(rides)]
+             "moving": r.get("moving", 0), "line": r.get("line", ""), "photos": count.get(r["id"], 0), "country": places.get(r["id"], ""),
+             "with": friends.on_ride(saved, r["id"], seen.get(r["id"], {}))} for r in reversed(rides)]
+
+
+def everyone(token):
+    """Names to suggest: people named in Immich, and friends added here."""
+    names, saved = {}, friends.load()
+    try:
+        r = requests.get(IMMICH + "/people", headers=auth(token), params={"size": 1000}, timeout=15)
+        found = [p.get("name") for p in r.json().get("people", []) if not p.get("isHidden")] if r.status_code == 200 else []
+    except (requests.RequestException, ValueError):
+        found = []
+    for name in found + [n for x in saved["rides"].values() for n in x.get("with", [])]:
+        if name and friends.tidy(name):
+            names.setdefault(friends.tidy(name).casefold(), friends.tidy(name))
+    mine = {n.casefold() for n in saved["me"]}
+    return {"names": sorted((n for k, n in names.items() if k not in mine), key=str.casefold), "me": saved["me"]}
 
 
 def smooth(a, d, reach=40):
@@ -603,6 +623,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.make(body)
         if self.path == "/api/share":
             return self.share(body)
+        if self.path == "/api/friends":
+            return self.friend(body)
         if self.path == "/api/oauth/start":
             return self.oauth_start()
         if self.path != "/api/login" or "application/json" not in self.headers.get("Content-Type", ""):
@@ -630,6 +652,23 @@ class Handler(BaseHTTPRequestHandler):
         if not allowed(token):
             return self.send({"error": "This account isn't the one these rides belong to."}, 403)
         self.send({}, extra=[self.session(token)])
+
+    def friend(self, body):
+        try:
+            token = self.token()
+            if "application/json" not in self.headers.get("Content-Type", ""):
+                return self.send({"error": "not found"}, 404)
+            if not allowed(token):
+                return self.send({"error": "sign in"}, 401)
+            want = json.loads(body)
+            if want["do"] in ("add", "remove") and int(want["ride"]) not in {r["id"] for r in rides_sorted()}:
+                raise ValueError
+            friends.change(want.get("ride"), want["do"], want["name"])
+            self.send({r["id"]: r["with"] for r in ride_list(token)} if want["do"] in ("me", "notme") else next(r["with"] for r in ride_list(token) if r["id"] == int(want["ride"])))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.send({"error": "That name didn't work. Try again."}, 400)
+        except requests.RequestException:
+            self.send({"error": "Immich isn't answering. Check that it's running."}, 502)
 
     def share(self, body):
         try:
@@ -729,6 +768,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({"immich": PUBLIC_IMMICH, "bed": printer[2] if printer else BED, "project": bool(printer)})
             if path == "/api/rides":
                 return self.send(ride_list(token))
+            if path == "/api/friends":
+                return self.send(everyone(token))
             if path == "/api/share":
                 return self.send(share_status(parse_qs(urlsplit(self.path).query).get("country", [""])[0]))
             m = re.fullmatch(r"/api/rides/(\d+)", path)
