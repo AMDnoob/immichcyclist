@@ -78,7 +78,9 @@ Nothing is public until you publish. What a page leaves out:
 - Dates, times, speeds, heart rate, photos and Strava links.
 - Rides that aren't public on Strava, unless you tick them yourself.
 
-Check the preview anyway. A place you started from fewer than five times is only hidden on the rides that started or finished there. **Stop sharing** removes the page and its link, but can't recall files people already downloaded.
+Check the preview anyway. A place you started from fewer than five times is only hidden on the rides that started or finished there. Set `DASHBOARD_PUBLIC_URL` in `.env` to your dashboard's web address, so the links you copy work for other people.
+
+**Stop sharing** removes the page and its link, but can't recall files people already downloaded.
 
 The route planner joins rides wherever they come within about 18 meters, so it can mistake a bridge for a junction. It only knows roads you've ridden, not closures or one-way rules.
 

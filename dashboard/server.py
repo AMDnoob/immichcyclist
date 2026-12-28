@@ -15,6 +15,7 @@ IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").rstrip("/") +
 STATE = os.environ.get("STATE_DIR", "/state")
 WEB = os.environ.get("WEB_DIR", "/web")
 PORT = int(os.environ.get("PORT", "3033"))
+PUBLIC_SITE = os.environ.get("DASHBOARD_PUBLIC_URL", "").rstrip("/")      # used in the links you share
 PUBLIC_IMMICH = os.environ.get("IMMICH_PUBLIC_URL", "").rstrip("/")      # used for "Open in Immich" when visiting over https
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 RAW = {".orf", ".arw", ".cr2", ".cr3", ".nef", ".raf", ".dng", ".rw2"}
@@ -765,7 +766,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({"error": "sign in"}, 401)
             if path == "/api/config":
                 printer = prints.settings(os.path.join(STATE, "printer.3mf"))
-                return self.send({"immich": PUBLIC_IMMICH, "bed": printer[2] if printer else BED, "project": bool(printer)})
+                return self.send({"immich": PUBLIC_IMMICH, "bed": printer[2] if printer else BED, "project": bool(printer), "site": PUBLIC_SITE})
             if path == "/api/rides":
                 return self.send(ride_list(token))
             if path == "/api/friends":

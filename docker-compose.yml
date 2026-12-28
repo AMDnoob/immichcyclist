@@ -17,6 +17,7 @@ services:
     environment:
       - IMMICH_URL=${IMMICH_URL}
       - IMMICH_PUBLIC_URL=${IMMICH_PUBLIC_URL:-}
+      - DASHBOARD_PUBLIC_URL=${DASHBOARD_PUBLIC_URL:-}
       - PRINTER_BED=${PRINTER_BED:-256x256}
     ports:
       - "3033:3033"

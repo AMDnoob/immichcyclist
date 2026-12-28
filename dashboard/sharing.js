@@ -16,7 +16,8 @@ export async function open(where, helpers) {
 }
 
 const head = () => t.el("div", { className: "row" }, t.el("h2", { textContent: "Share your rides in " + t.the(country) }), t.el("button", { type: "button", className: "link", textContent: "Close", onclick: close }));
-const link = draft => location.origin + "/share/" + state.id + (draft ? "?draft" : "");
+// The link to share is the dashboard's public address. A preview stays at this address, where you're signed in.
+const link = draft => (!draft && t.site || location.origin) + "/share/" + state.id + (draft ? "?draft" : "");
 
 function draw() {
   if (!box) return;
@@ -36,7 +37,8 @@ function draw() {
       el("div", { className: "acts" },
         el("button", { type: "button", className: "main-button", textContent: "Copy link", onclick: async e => { try { await navigator.clipboard.writeText(link()); e.target.textContent = "Copied"; } catch { input.select(); } } }),
         el("a", { className: "second", href: link(), target: "_blank", rel: "noopener", textContent: "Open" }),
-        el("button", { type: "button", className: "link", textContent: "Stop sharing", onclick: () => act("stop") }))));
+        el("button", { type: "button", className: "link", textContent: "Stop sharing", onclick: () => act("stop") })),
+      !t.site && /^(localhost$|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|\[)|\.local$/.test(location.hostname) ? el("p", { textContent: "This link only works at home. To share it, open the dashboard at its web address, or set DASHBOARD_PUBLIC_URL." }) : ""));
   }
 
   const last = kept || state.draft || state.live, chosen = last ? new Set(last.ids) : null;
