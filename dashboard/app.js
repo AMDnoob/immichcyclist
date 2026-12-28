@@ -337,7 +337,7 @@ $("#make").onclick = openPrint;
 /* So is the window for sharing a country. */
 let sharePage = null;
 $("#share").onclick = async () => {
-  try { sharePage ||= await import("/sharing.js?v=1"); } catch { return busy("The sharing window didn't load. Reload the page to try again."); }
+  try { sharePage ||= await import("/sharing.js?v=2"); } catch { return busy("The sharing window didn't load. Reload the page to try again."); }
   sharePage.open(where, { api, el, num, far, day, the });
 };
 

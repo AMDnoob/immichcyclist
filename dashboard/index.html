@@ -88,6 +88,15 @@ button { cursor: pointer; }
 #sharing .rides label { padding: 6px 0; display: grid; grid-template-columns: 17px minmax(0, 1fr) auto; gap: 10px; align-items: center; }
 #sharing .rides span { overflow-wrap: anywhere; }
 #sharing .live { background: var(--mist); border-radius: 4px; padding: 14px 16px; display: grid; gap: 10px; }
+#sharing .get-ride { display: flex; justify-content: space-between; gap: 14px; align-items: baseline; padding: 6px 0; }
+#sharing .get-ride a { color: var(--ink); font-weight: 650; white-space: nowrap; }
+#sharing .drop { display: grid; gap: 2px; border: 2px dashed var(--slate); border-radius: 4px; padding: 16px; text-align: center; cursor: pointer; position: relative; }
+#sharing .drop.over, #sharing .drop:hover { background: var(--mist); }
+#sharing .drop:focus-within { outline: 3px solid var(--route); outline-offset: 2px; }
+#sharing .drop input { position: absolute; opacity: 0; inset: 0; width: 100%; height: 100%; cursor: pointer; }
+#sharing details { margin-top: 10px; }
+#sharing details > * + * { margin-top: 10px; }
+#sharing summary { cursor: pointer; font-weight: 650; }
 #sharing .acts { display: flex; gap: 10px 14px; flex-wrap: wrap; align-items: center; }
 #sharing .second { border: 1.5px solid var(--ink); background: none; border-radius: 4px; padding: 10px 16px; font-weight: 650; color: var(--ink); text-decoration: none; }
 #sharing .second:hover { background: var(--mist); }
@@ -236,6 +245,6 @@ button { cursor: pointer; }
 </div>
 
 <script src="/leaflet/leaflet.js"></script>
-<script src="/app.js?v=5"></script>
+<script src="/app.js?v=6"></script>
 </body>
 </html>

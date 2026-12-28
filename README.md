@@ -55,11 +55,14 @@ Making a print of an area downloads its terrain from a public AWS data set, so t
 
 ## Share a country
 
-Strava's API rules only let an app show your data to you. So public pages are made from the files in your own Strava download, never from the API.
+Strava's API rules only let an app show your data to you. So public pages are made from files you download from Strava yourself, never from the API.
+
+In the dashboard, pick a country and choose **Share this country**. The window lists your rides there with a download link for each. Download the ones you want, drop the files into the window, then choose rides, open the preview and publish.
+
+To add every ride at once instead:
 
 1. On the Strava website, open **Settings**, then **My Account**. Under "Download your account", choose **Get Started**, then **Request download**. That page can also delete your account, so take care.
 2. When the ZIP arrives, put its `activities.csv` and `activities` folder in `state/export`.
-3. In the dashboard, pick a country and choose **Share this country**. Choose the rides, open the preview, then publish.
 
 Nothing is public until you publish. What a page leaves out:
 

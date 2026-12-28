@@ -1,20 +1,23 @@
 """Public pages of a country's rides, for other riders to plan with.
 
 Strava's rules don't let an app show data from its API to anyone but you, so everything on a public page
-is read from the files in your own Strava download (state/export). The API is only used to pick the rides.
+is read from files you downloaded from Strava yourself: the whole archive (state/export) or single rides added in
+the browser. The API is only used to tell which ride is which.
 
 A public page is a folder of finished files. Visitors get those files and nothing else.
 Starts, finishes and places you often set out from are cut away before anything is written.
 """
-import gzip, hashlib, hmac, json, math, os, re, secrets, shutil, struct, threading, time
+import gzip, hashlib, hmac, html, io, json, math, os, re, secrets, shutil, struct, threading, time
 import csv
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timezone
 import numpy as np
 
 STATE = os.environ.get("STATE_DIR", "/state")
 HOME = os.environ.get("SHARES_DIR", "/shares")
 EXPORT = os.path.join(STATE, "export")
+OWN = os.path.join(HOME, "files")
+MOST = 60_000_000      # bytes in one ride file
 OFTEN = 5              # this many starts and finishes in one spot make it a place to hide on every ride
 WIDE = 1000            # meters hidden around those places, at least
 GAP = 400              # meters without a position: treated as a break, not a straight road
@@ -30,7 +33,7 @@ class ShareError(Exception):
 
 # ---------- your Strava download ----------
 def read_fit(data):
-    """Positions from a FIT file: [(lat, lon, altitude or None)]"""
+    """Positions from a FIT file: [(lat, lon, altitude or None, time or None)]"""
     out, start = [], 0
     while start + 12 <= len(data) and data[start + 8:start + 12] == b".FIT":
         i = start + data[start]
@@ -70,7 +73,11 @@ def read_fit(data):
                         if alt is None and find.get(field, (0, 0))[1] == struct.calcsize(code):
                             v = struct.unpack_from(big + code, data, i + find[field][0])[0]
                             alt = None if v == none else v / 5 - 500
-                    out.append((lat * 180 / 2 ** 31, lon * 180 / 2 ** 31, alt))
+                    when = None
+                    if find.get(253, (0, 0))[1] == 4:
+                        v = struct.unpack_from(big + "I", data, i + find[253][0])[0]
+                        when = None if v == 0xFFFFFFFF else v + 631065600      # FIT counts from the end of 1989
+                    out.append((lat * 180 / 2 ** 31, lon * 180 / 2 ** 31, alt, when))
             i += size
         start = end + 2
     return out
@@ -83,44 +90,104 @@ def read_xml(data):
         tag = p.tag.rsplit("}", 1)[-1]
         if tag not in ("trkpt", "Trackpoint"):
             continue
-        lat, lon, alt = p.get("lat"), p.get("lon"), None
+        lat, lon, alt, when = p.get("lat"), p.get("lon"), None, None
         for c in p.iter():
             name = c.tag.rsplit("}", 1)[-1]
             if name in ("ele", "AltitudeMeters"):
                 alt = c.text
+            elif name in ("time", "Time"):
+                try:
+                    t = datetime.fromisoformat((c.text or "").strip().replace("Z", "+00:00"))
+                    when = (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+                except ValueError:
+                    pass
             elif name == "LatitudeDegrees":
                 lat = c.text
             elif name == "LongitudeDegrees":
                 lon = c.text
         if lat and lon:
-            out.append((float(lat), float(lon), float(alt) if alt else None))
+            out.append((float(lat), float(lon), float(alt) if alt else None, when))
     return out
 
 
+def positions(data):
+    return read_fit(data) if data[8:12] == b".FIT" else read_xml(data)
+
+
+def grid(points):
+    p = np.array([(q[0], q[1], np.nan if q[2] is None else q[2]) for q in points], float).reshape(-1, 3)
+    return p[(np.abs(p[:, 0]) <= 90) & (np.abs(p[:, 1]) <= 180) & ((p[:, 0] != 0) | (p[:, 1] != 0))]
+
+
 def read_file(name):
-    """A ride from the download: array of (lat, lon, altitude)."""
-    full = os.path.realpath(os.path.join(EXPORT, name))
-    if not full.startswith(os.path.realpath(EXPORT) + os.sep):
+    """A ride from your download: array of (lat, lon, altitude). Rides added one at a time are in own/."""
+    root = os.path.realpath(OWN if name.startswith("own/") else EXPORT)
+    full = os.path.realpath(os.path.join(root, name.removeprefix("own/")))
+    if not full.startswith(root + os.sep):
         return np.zeros((0, 3))
     with open(full, "rb") as f:
         data = f.read()
     if data[:2] == b"\x1f\x8b":
         data = gzip.decompress(data)
-    points = read_fit(data) if data[8:12] == b".FIT" else read_xml(data)
-    p = np.array([(a, b, np.nan if c is None else c) for a, b, c in points], float).reshape(-1, 3)
-    return p[(np.abs(p[:, 0]) <= 90) & (np.abs(p[:, 1]) <= 180) & ((p[:, 0] != 0) | (p[:, 1] != 0))]
+    return grid(positions(data))
+
+
+def owned():
+    """Rides added one at a time: {Strava id: (name, file)}"""
+    try:
+        with open(os.path.join(OWN, "names.json")) as f:
+            return {int(i): (n, f"own/{i}.gz") for i, n in json.load(f).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def add_file(data, filename, rides):
+    """Keeps a ride downloaded from Strava by itself. rides: [(id, start, end, (lat, lon))], to tell which one it is."""
+    if data[:2] == b"\x1f\x8b":
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as f:
+            data = f.read(MOST + 1)
+    if data[:4] == b"PK\x03\x04":
+        raise ShareError("That's a ZIP. Add the ride files themselves, or use the setup script for a whole archive.")
+    try:
+        if len(data) > MOST:
+            raise ValueError
+        points = positions(data)
+    except (ValueError, ET.ParseError, struct.error, IndexError):
+        raise ShareError("That isn't a ride file. It should be a GPX, FIT or TCX file.")
+    times, p = [q[3] for q in points if q[3]], grid(points)
+    if len(p) < 20 or not times:
+        raise ShareError("That file has no times in it, so it can't be matched to a ride. Use Export GPX on the ride's own Strava page.")
+    first, last, best = min(times), max(times), None
+    for id, start, end, at in rides:
+        shared = min(last, end) - max(first, start)
+        if shared > .8 * min(last - first, end - start) and away(p, at).min() < 2000 and (best is None or shared > best[0]):
+            best = shared, id
+    if not best:
+        raise ShareError("That file doesn't match any of your rides.")
+    title = re.search(r"<trk>\s*<name>(.*?)</name>", data[:20000].decode("utf8", "ignore"), re.S) if data[8:12] != b".FIT" else None
+    title = html.unescape(re.sub(r"^\s*<!\[CDATA\[(.*)\]\]>\s*$", r"\1", title[1], flags=re.S)) if title else re.sub(r"(\s*\(\d+\))?(\.(gpx|fit|tcx|gz))+$", "", filename, flags=re.I).replace("_", " ")
+    with lock:
+        os.makedirs(OWN, exist_ok=True)
+        with open(os.path.join(OWN, f"{best[1]}.gz"), "wb") as f:
+            f.write(gzip.compress(data, 6))
+        names = {str(i): n for i, (n, _) in owned().items()}
+        names[str(best[1])] = " ".join(title.split())[:120]
+        with open(os.path.join(OWN, "names.json.new"), "w") as f:
+            json.dump(names, f)
+        os.replace(os.path.join(OWN, "names.json.new"), os.path.join(OWN, "names.json"))
+    return best[1]
 
 
 listing = {"key": None, "rides": {}}
 
 
 def exported():
-    """Rides in the download: {Strava id: (name, file)}. Columns are found by place, since their names follow the account's language."""
+    """Rides you've downloaded: {Strava id: (name, file)}. Columns are found by place, since their names follow the account's language."""
     path = os.path.join(EXPORT, "activities.csv")
     try:
         key = os.stat(path).st_mtime_ns
     except OSError:
-        return {}
+        return owned()
     with lock:
         if listing["key"] != key:
             found = {}
@@ -130,7 +197,7 @@ def exported():
                     if file and row[0].isdigit():
                         found[int(row[0])] = (row[2], file)
             listing.update(key=key, rides=found)
-        return listing["rides"]
+        return {**owned(), **listing["rides"]}
 
 
 def export_day():
@@ -411,7 +478,7 @@ def build(country, ids, title, names, trim, ends, job):
             loaded.append((id, points))
             ends[id] = [tuple(points[0, :2]), tuple(points[-1, :2])]
     if not loaded:
-        raise ShareError("None of those rides are in your Strava download. Ask Strava for a new one, then run the share step again.")
+        raise ShareError("None of those rides have a file from Strava yet. Add their files first.")
     hidden = [(nudge(key, f"{round(c[0], 2)} {round(c[1], 2)}", c, WIDE * .4), WIDE * 1.4) for c in often([e for pair in ends.values() for e in pair])]
     everything, total, up = [], 0, 0
     with lock:

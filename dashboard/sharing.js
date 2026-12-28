@@ -1,11 +1,11 @@
 // The owner's window for sharing a country: choose rides, look at a preview, publish, stop.
-let box = null, country, t, state, timer;
+let box = null, country, t, state, timer, kept, added;
 
 export function close() { clearTimeout(timer); if (box) { box.remove(); box = null; } }
 
 export async function open(where, helpers) {
   close();
-  country = where; t = helpers;
+  country = where; t = helpers; kept = null; added = new Set();
   box = t.el("dialog", { id: "sharing" }); box.setAttribute("aria-label", "Share your rides");
   box.addEventListener("close", close);
   document.body.append(box);
@@ -26,11 +26,7 @@ function draw() {
   const said = el("p", { id: "said" }); said.setAttribute("role", "status");
 
   if (!ready.length) {
-    form.append(el("p", { textContent: state.export ? "None of these rides are in your Strava download. If they're newer than the download, get a new one."
-      : "Strava doesn't let apps show other people the rides they fetch for you. The files you download from Strava yourself are yours to share, so a public page is made from those." }),
-      el("ol", {}, el("li", {}, "On the Strava website, open ", el("strong", { textContent: "Settings" }), ", then ", el("strong", { textContent: "My Account" }), "."),
-        el("li", {}, "Under Download your account, choose ", el("strong", { textContent: "Get Started" }), ", then ", el("strong", { textContent: "Request download" }), ". Take care on that page: it can also delete your account."),
-        el("li", { textContent: "Strava emails you a link, usually within a few hours. Download the file, then add it to the dashboard as described in the setup notes." })));
+    form.append(el("p", { textContent: "Strava doesn't let apps show other people the rides they fetch for you. Files you download from Strava yourself are yours to share, so a public page is made from those." }), ...adding(), said);
     return;
   }
 
@@ -43,12 +39,12 @@ function draw() {
         el("button", { type: "button", className: "link", textContent: "Stop sharing", onclick: () => act("stop") }))));
   }
 
-  const last = state.draft || state.live, chosen = last ? new Set(last.ids) : null;
+  const last = kept || state.draft || state.live, chosen = last ? new Set(last.ids) : null;
   form.append(el("label", {}, el("span", { className: "name", textContent: "Page title" }), el("input", { type: "text", name: "title", maxLength: 90, value: last ? last.title : "Cycling in " + t.the(country) })));
 
   // Rides that aren't public on Strava start unticked
   const open_ = r => r.who === "everyone", list = el("div", { className: "rides" });
-  for (const r of ready) list.append(el("label", {}, el("input", { type: "checkbox", name: "ride", value: r.id, checked: chosen ? chosen.has(r.id) : open_(r) }),
+  for (const r of ready) list.append(el("label", {}, el("input", { type: "checkbox", name: "ride", value: r.id, checked: chosen ? chosen.has(r.id) || added.has(r.id) && open_(r) : open_(r) }),
     el("span", {}, r.name, el("span", { className: "quiet", textContent: "  " + t.day(r.local, { month: "short", day: "numeric", year: "numeric" }) + (open_(r) ? "" : r.who === "followers_only" ? ", followers only on Strava" : r.who === "only_me" ? ", private on Strava" : ", check that it's public") })),
     el("span", { className: "quiet", textContent: t.far(r.dist) })));
   const tally = el("span", { className: "quiet" }), boxes = () => [...list.querySelectorAll("input")];
@@ -57,7 +53,7 @@ function draw() {
   const missing = state.rides.length - ready.length;
   form.append(el("div", {}, el("div", { className: "row" }, el("span", { className: "name", textContent: "Rides" }), tally,
       el("button", { type: "button", className: "link", textContent: "All or none", onclick: () => { const on = boxes().some(b => !b.checked); boxes().forEach(b => { b.checked = on; }); count(); } })), list,
-    missing ? el("p", { className: "quiet", textContent: `${num(missing)} more ${missing === 1 ? "ride isn't" : "rides aren't"} in your Strava download from ${t.day(state.export, { month: "long", day: "numeric", year: "numeric" })}.` }) : ""));
+    missing ? el("details", { open: added.size > 0 }, el("summary", { textContent: `Add ${num(missing)} more ${missing === 1 ? "ride" : "rides"}` }), ...adding()) : ""));
 
   const trim = el("select", { name: "trim" }, ...[[0, "Nothing"], [200, "At least 200 meters"], [500, "At least 500 meters"], [1000, "At least 1 kilometer"], [2000, "At least 2 kilometers"]].map(([v, x]) => el("option", { value: v, textContent: x })));
   trim.value = String(last ? last.trim : 500);
@@ -76,12 +72,50 @@ function draw() {
   if (job && !job.over) watch(); else if (job && job.error) said.textContent = job.error;
 }
 
+// Rides without a file yet, each with its download link, and a place to drop the files
+function adding() {
+  const { el } = t, list = el("div", { className: "rides" });
+  for (const r of state.rides.filter(r => !r.file)) list.append(el("div", { className: "get-ride" },
+    el("span", {}, r.name, el("span", { className: "quiet", textContent: "  " + t.day(r.local, { month: "short", day: "numeric", year: "numeric" }) + ", " + t.far(r.dist) })),
+    el("a", { href: `https://www.strava.com/activities/${r.id}/export_gpx`, target: "_blank", rel: "noopener noreferrer", textContent: "Download", onclick: e => { e.target.textContent = "Download again"; } })));
+  const input = el("input", { type: "file", multiple: true, onchange: () => send(input.files) });
+  const drop = el("label", { className: "drop" }, el("strong", { textContent: "Add the files you downloaded" }), el("span", { className: "quiet", textContent: "Drop them here, or click to choose. You can add several at once." }), input);
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); send(e.dataTransfer.files); };
+  return [el("p", { textContent: "Download the rides you want to share. You need to be signed in to Strava in this browser." }), list, drop];
+}
+
+async function send(files) {
+  files = [...files]; if (!files.length) return;
+  const f = box.querySelector("form").elements;
+  if (f.title) kept = { title: f.title.value, names: f.names.checked, trim: +f.trim.value, ids: [...box.querySelectorAll("input[name=ride]:checked")].map(b => +b.value) };
+  const had = new Set(state.rides.filter(r => r.file).map(r => r.id)); added = new Set();      // only new rides get ticked, never one you unticked
+  let good = 0, elsewhere = 0; const bad = [];
+  for (const [i, file] of files.entries()) {
+    lock(`Adding ${i + 1} of ${files.length}`);
+    try {
+      const a = await t.api("/api/share/file?name=" + encodeURIComponent(file.name), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file });
+      if (!had.has(a.id)) added.add(a.id);
+      a.country === country ? good++ : elsewhere++;
+    } catch (e) { bad.push(file.name + ": " + e.message); }
+    if (!box) return;
+  }
+  try { state = await t.api("/api/share?country=" + encodeURIComponent(country)); } catch {}
+  if (!box) return;
+  draw();
+  const rides = n => n === 1 ? "1 ride" : n + " rides", said = box.querySelector("#said");
+  said.textContent = [good ? `Added ${rides(good)}.` : "", elsewhere ? `Added ${rides(elsewhere)} from another country.` : "", ...bad].filter(Boolean).join(" ");
+  said.scrollIntoView({ block: "nearest" });
+}
+
 function lock(text) {
   for (const b of box.querySelectorAll("button:not(.link), input, select")) b.disabled = true;
   box.querySelector("#said").textContent = text;
 }
 
 async function act(what, more = {}) {
+  kept = null;
   lock(what === "build" ? "Starting" : "One moment");
   try { state = await t.api("/api/share", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ country, do: what, ...more }) }); draw(); }
   catch (e) { if (!box) return; const said = box.querySelector("#said"); for (const b of box.querySelectorAll(":disabled")) b.disabled = false; said.textContent = e.message; }

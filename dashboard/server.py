@@ -411,7 +411,7 @@ def share_status(country):
             listed.append({"id": r["id"], "name": r["name"], "local": r.get("local"), "dist": r.get("dist", 0), "who": r.get("who"), "file": r["id"] in files})
     id, share = shares.find(country)
     job = shares.jobs.get(country)
-    return {"export": shares.export_day() if files else None, "rides": listed, "id": id, "public": bool(share and share.get("public")),
+    return {"rides": listed, "id": id, "public": bool(share and share.get("public")),
             "live": share and share.get("live"), "draft": share and share.get("draft"), "job": job}
 
 
@@ -545,6 +545,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length") or 0)
+        if urlsplit(self.path).path == "/api/share/file":
+            return self.add_ride(size)
         if not 0 <= size < 200000:
             self.close_connection = True
             return self.send({"error": "That's too big."}, 413)
@@ -602,6 +604,32 @@ class Handler(BaseHTTPRequestHandler):
             self.send({"error": str(e)}, 422)
         except (ValueError, KeyError, TypeError, AttributeError):
             self.send({"error": "That didn't work. Close this and try again."}, 400)
+        except requests.RequestException:
+            self.send({"error": "Immich isn't answering. Check that it's running."}, 502)
+
+    def add_ride(self, size):
+        """One ride file from the sharing window. Nothing is read until the person is known."""
+        self.close_connection = True
+        try:
+            if self.headers.get("Content-Type") != "application/octet-stream":
+                return self.send({"error": "not found"}, 404)
+            if not allowed(self.token()):
+                return self.send({"error": "sign in"}, 401)
+            if not 0 < size <= shares.MOST:
+                return self.send({"error": "That file is too big to be a ride."}, 413)
+            data = self.rfile.read(size)
+            rides = []
+            for r in rides_sorted():
+                p = decode(r.get("line") or "", 100000)
+                if p:
+                    rides.append((r["id"], r["start"], r["end"], p[0]))
+            name = parse_qs(urlsplit(self.path).query).get("name", ["ride"])[0]
+            id = shares.add_file(data, name, rides)
+            self.send({"id": id, "country": places.get(id)})
+        except shares.ShareError as e:
+            self.send({"error": str(e)}, 422)
+        except (ValueError, OSError, EOFError):
+            self.send({"error": "That file couldn't be read. Download it again."}, 400)
         except requests.RequestException:
             self.send({"error": "Immich isn't answering. Check that it's running."}, 502)
 
