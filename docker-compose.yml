@@ -1,0 +1,26 @@
+name: immichcyclist
+
+services:
+  sync:
+    build: ./sync
+    environment:
+      - IMMICH_URL=${IMMICH_URL}
+    volumes:
+      - ./users.json:/config/users.json:ro
+      - ./state:/state
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  dashboard:
+    build: ./dashboard
+    environment:
+      - IMMICH_URL=${IMMICH_URL}
+      - IMMICH_PUBLIC_URL=${IMMICH_PUBLIC_URL:-}
+    ports:
+      - "3033:3033"
+    volumes:
+      - ./state:/state:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

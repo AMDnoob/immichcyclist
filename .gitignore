@@ -1,0 +1,6 @@
+# Never commit these: they hold your keys and your routes
+users.json
+state/
+.env
+.DS_Store
+__pycache__/

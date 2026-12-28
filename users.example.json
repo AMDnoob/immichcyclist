@@ -1,0 +1,12 @@
+{
+  "strava_client_id": "12345",
+  "strava_client_secret": "from https://www.strava.com/settings/api",
+  "immich_url": "http://immich-server:2283",
+  "users": [
+    {
+      "name": "You",
+      "strava_refresh_token": "made by connect_strava.py",
+      "immich_api_key": "from Immich: Account Settings, API Keys"
+    }
+  ]
+}

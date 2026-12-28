@@ -1,0 +1,361 @@
+"use strict";
+const $ = s => document.querySelector(s);
+const NS = "http://www.w3.org/2000/svg";
+let rides = [], ride = null, at = -1, show = "photos", playing = null, plot = null;
+let metric = false, byCountry = false, where = "", immich = "";
+try { metric = localStorage.getItem("units") === "km"; byCountry = localStorage.getItem("group") === "country"; } catch {}
+
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const svg = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
+const num = (n, d = 0) => n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+const far = m => metric ? num(m / 1000, 1) + " km" : num(m / 1609.344, 1) + " mi";
+const high = m => metric ? num(m) + " m" : num(m * 3.28084) + " ft";
+const span = s => { const h = Math.floor(s / 3600), m = Math.round(s % 3600 / 60); return h ? h + " h " + m + " min" : m + " min"; };
+const day = (iso, o) => iso ? new Date(iso.slice(0, 10) + "T12:00:00Z").toLocaleDateString("en-US", { timeZone: "UTC", ...o }) : "";
+const clock = s => { const t = ((ride.clock + s) % 86400 + 86400) % 86400, h = Math.floor(t / 3600); return (h % 12 || 12) + ":" + String(Math.floor(t % 3600 / 60)).padStart(2, "0") + (h < 12 ? " am" : " pm"); };
+const count = n => num(n) + (n === 1 ? " photo" : " photos");
+
+async function api(path, options) {
+  const r = await fetch(path, options);
+  const body = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== "/api/login") { signIn(); throw new Error("signed out"); }
+  if (!r.ok) throw new Error(body.error || "Something went wrong. Reload the page to try again.");
+  return body;
+}
+
+function line(s) {                         // Google's encoded polyline format, as Strava sends it
+  const out = []; let i = 0, a = 0, b = 0;
+  while (i < s.length) for (const k of [0, 1]) {
+    let c, shift = 0, v = 0;
+    do { c = s.charCodeAt(i++) - 63; v |= (c & 31) << shift; shift += 5; } while (c >= 32);
+    v = v & 1 ? ~(v >> 1) : v >> 1;
+    if (k) { b += v; out.push([a / 1e5, b / 1e5]); } else a += v;
+  }
+  return out;
+}
+
+/* ---------- map ---------- */
+const map = L.map("map", { preferCanvas: true, zoomSnap: .5 }).setView([30, 0], 2);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(map);
+const everyRide = L.featureGroup(), oneRide = L.featureGroup();
+const here = L.marker([0, 0], { icon: L.divIcon({ className: "", html: '<div class="here"></div>', iconSize: [20, 20] }), interactive: false, keyboard: false, zIndexOffset: 1000 });
+
+function drawAll() {
+  everyRide.clearLayers();
+  for (const r of visible()) {
+    if (!r.line) continue;
+    const pts = line(r.line);
+    if (pts.length < 2) continue;
+    const open = () => { location.hash = "ride/" + r.id; };
+    L.polyline(pts, { color: "#d6006c", weight: r.photos ? 3 : 2, opacity: r.photos ? .8 : .45 }).bindTooltip(r.name, { sticky: true }).on("click", open).addTo(everyRide);
+    if (r.photos) L.circleMarker(pts[0], { radius: 6, weight: 2.5, color: "#fff", fillColor: "#d6006c", fillOpacity: 1 }).bindTooltip(r.name + ", " + count(r.photos)).on("click", open).addTo(everyRide);
+  }
+}
+
+function fit(layer) { const b = layer.getBounds(); if (b.isValid()) map.fitBounds(b, { padding: [36, 36], animate: false }); }
+
+/* ---------- ride list ---------- */
+function visible() {
+  const q = $("#search").value.trim().toLowerCase();
+  return rides.filter(r => (show === "all" || r.photos) && (!where || r.country === where) && (!q || r.name.toLowerCase().includes(q) || r.country.toLowerCase().includes(q) || day(r.local, { month: "long", day: "numeric", year: "numeric" }).toLowerCase().includes(q)));
+}
+
+function sketch(s) {
+  const g = svg("svg", { viewBox: "-2 -2 48 48", "aria-hidden": "true" }), p = s ? line(s) : [];
+  if (p.length > 1) {
+    const k = Math.cos(p[0][0] * Math.PI / 180), xs = p.map(a => a[1] * k), ys = p.map(a => -a[0]);
+    const x0 = Math.min(...xs), y0 = Math.min(...ys), w = Math.max(...xs) - x0, h = Math.max(...ys) - y0, z = 44 / (Math.max(w, h) || 1);
+    g.append(svg("path", { d: "M" + p.map((_, i) => ((xs[i] - x0) * z + (44 - w * z) / 2).toFixed(1) + " " + ((ys[i] - y0) * z + (44 - h * z) / 2).toFixed(1)).join("L") }));
+  }
+  return g;
+}
+
+function tallies() {                       // countries with rides in the current view, most rides first
+  const n = new Map();
+  for (const r of rides) if (r.country && (show === "all" || r.photos)) n.set(r.country, (n.get(r.country) || 0) + 1);
+  return [...n].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+}
+
+function drawWhere() {
+  const s = $("#where"), all = tallies();
+  if (where && !all.some(c => c[0] === where)) where = "";
+  s.replaceChildren(el("option", { value: "", textContent: "All countries" }), ...all.map(([c, n]) => el("option", { value: c, textContent: c + " (" + num(n) + ")" })));
+  s.value = where;
+  $("#group").textContent = byCountry ? "Group by year" : "Group by country";
+}
+
+function refresh() { limit = 150; drawWhere(); drawList(); if (!ride) { heading(); drawAll(); fit(everyRide); } }
+
+let limit = 150;
+function drawList() {
+  const box = $("#rides"), order = new Map(tallies().map((c, i) => [c[0], i])); let list = visible(), year = null;
+  if (byCountry) list = [...list].sort((a, b) => (order.get(a.country) ?? 999) - (order.get(b.country) ?? 999));
+  box.replaceChildren();
+  for (const r of list.slice(0, limit)) {
+    const y = byCountry ? r.country || "Country not known yet" : (r.local || "").slice(0, 4);
+    if (y !== year) {
+      year = y;
+      const li = el("li", { className: "year" });
+      if (byCountry && r.country && !where) li.append(el("button", { title: "Show only " + y, onclick: () => { where = y; if (ride) location.hash = ""; else refresh(); drawWhere(); } }, y, el("small", { textContent: num(list.filter(x => x.country === y).length) + (list.filter(x => x.country === y).length === 1 ? " ride" : " rides") })));
+      else li.textContent = y;
+      box.append(li);
+    }
+    const b = el("button", {}, sketch(r.line), el("span", {}, el("strong", { textContent: r.name }),
+      el("span", { className: "sub" }, el("span", { textContent: day(r.local, byCountry ? { month: "short", day: "numeric", year: "numeric" } : { month: "short", day: "numeric" }) + ", " + far(r.dist) }), r.photos ? el("span", { textContent: count(r.photos) }) : "")));
+    if (ride && ride.id === r.id) b.setAttribute("aria-current", "true");
+    b.onclick = () => { location.hash = "ride/" + r.id; };
+    box.append(el("li", {}, b));
+  }
+  if (list.length > limit) box.append(el("li", { className: "empty" }, el("button", { className: "link", textContent: "Show more rides", onclick: () => { limit += 300; drawList(); } })));
+  if (!list.length) box.append(el("li", { className: "empty", textContent: $("#search").value ? "No rides match that search." : "No rides with photos yet. Choose All rides to see the rest." }));
+}
+
+const the = c => /^(United|Netherlands|Philippines|Czech|Dominican|Bahamas)/.test(c) ? "the " + c : c;
+
+function heading() {
+  const h = $("#title h2"), p = $("#title p"), f = $("#facts");
+  f.replaceChildren();
+  if (!ride) {
+    const v = visible();
+    const kind = show === "all" ? "Every ride" : "Rides with photos";
+    h.textContent = !where ? kind : where === "Virtual rides" ? where : kind + " in " + the(where);
+    p.textContent = "Pick a ride from the list or the map.";
+    fact("Rides", num(v.length)); fact("Distance", metric ? num(v.reduce((a, r) => a + r.dist, 0) / 1000) + " km" : num(v.reduce((a, r) => a + r.dist, 0) / 1609.344) + " mi"); fact("Photos", num(v.reduce((a, r) => a + r.photos, 0)));
+    return;
+  }
+  h.textContent = ride.name;
+  p.textContent = day(ride.local, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
+  const c = (rides.find(r => r.id === ride.id) || {}).country; if (c && c !== "Virtual rides") p.textContent += " in " + the(c);
+  fact("Distance", far(ride.dist)); fact("Climbed", high(ride.climb)); fact("Moving", span(ride.moving)); fact("Photos", num(ride.photos.length));
+  function fact(k, v) { f.append(el("div", {}, el("dt", { textContent: k }), el("dd", { textContent: v }))); }
+}
+function fact(k, v) { $("#facts").append(el("div", {}, el("dt", { textContent: k }), el("dd", { textContent: v }))); }
+
+/* ---------- one ride ---------- */
+function whereIs(p) { return p.lat != null ? [p.lat, p.lon] : p.d != null && ride.points.length ? pointAt(p.d).slice(2, 4) : null; }
+
+function pointAt(d) {
+  const P = ride.points; let a = 0, b = P.length - 1;
+  while (b - a > 1) { const m = (a + b) >> 1; if (P[m][0] <= d) a = m; else b = m; }
+  const f = Math.min(1, Math.max(0, (d - P[a][0]) / ((P[b][0] - P[a][0]) || 1)));
+  return P[a].map((v, i) => v == null ? null : v + f * (P[b][i] - v));
+}
+
+async function openRide(id, photo) {
+  if (!ride || ride.id !== id) {
+    stop(); closePhoto(false);
+    busy("Loading the ride");
+    let d;
+    try { d = await api("/api/rides/" + id); } catch (e) { return busy(e.message); }
+    ride = d; at = -1;
+    $("#app").classList.add("open");
+    heading(); drawList(); busy();
+    $("#profile").hidden = false;
+    everyRide.remove(); oneRide.clearLayers(); here.remove(); oneRide.addTo(map);
+    map.invalidateSize({ animate: false });
+    const pts = ride.points.length ? ride.points.map(p => [p[2], p[3]]) : line(ride.line);
+    if (pts.length > 1) { L.polyline(pts, { color: "#fff", weight: 8, interactive: false }).addTo(oneRide); L.polyline(pts, { color: "#d6006c", weight: 4, interactive: false }).addTo(oneRide); }
+    ride.photos.forEach((p, i) => {
+      const w = whereIs(p); if (!w) return;
+      L.circleMarker(w, { radius: 5, weight: 2, color: "#14304a", fillColor: "#fff", fillOpacity: 1 }).on("click", () => go(i))
+        .bindTooltip(() => el("img", { src: thumb(p), alt: "", width: 150, height: 112 }), { className: "shot", direction: "top", offset: [0, -6] }).addTo(oneRide);
+    });
+    fit(oneRide);
+    drawProfile();
+  }
+  if (photo != null) { const i = ride.photos.findIndex(p => p.id === photo); if (i >= 0) return view(i); }
+  closePhoto();
+}
+
+const thumb = p => "/api/photo/" + p.id + "/thumbnail";
+const go = i => { location.replace("#ride/" + ride.id + "/" + ride.photos[i].id); };
+
+/* ---------- stage profile ---------- */
+function drawProfile() {
+  const box = $("#plot"), s = $("#plot svg"), pins = $("#pins");
+  s.replaceChildren(); pins.replaceChildren(); plot = null;
+  const has = ride.photos.length > 0, P = ride.points;
+  $("#play").hidden = !has; $("#steep").hidden = P.length < 2 || P[0][1] == null;
+  const small = box.clientHeight < 200, W = box.clientWidth, H = box.clientHeight, size = has ? (small ? 46 : 58) : 0, foot = 20;
+  if (P.length < 2) {
+    readout("The full route is still on its way from Strava. It'll be here in a day or two.");
+    if (has) { const n = Math.max(1, Math.floor(W / (size + 8))), step = Math.max(1, Math.ceil(ride.photos.length / n)); for (let i = 0, k = 0; i < ride.photos.length; i += step, k++) pin(i, k * (size + 8), size, Math.min(step, ride.photos.length - i)); }
+    return;
+  }
+  const flat = P[0][1] == null, top = size + (has ? 26 : 12), end = P[P.length - 1][0] || 1;
+  let lo = Infinity, hi = -Infinity;
+  for (const p of P) { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; }
+  if (flat) { lo = 0; hi = 1; }
+  const room = Math.max(hi - lo, flat ? 1 : 80), base = H - foot;
+  const X = d => d / end * W, Y = a => flat ? base - 14 : base - 6 - (a - lo) / room * (base - 6 - top);
+  plot = { X, Y, W, end, base, flat };
+  const n = Math.min(260, Math.floor(W / 4)), colors = ["var(--g0)", "var(--g1)", "var(--g2)", "var(--g3)"];
+  let prev = pointAt(0), run = "", tone = -1, x0 = 0;
+  const flush = x => { if (run) s.append(svg("path", { d: `M${x0} ${base}L${run}${x} ${base}Z`, fill: colors[tone], stroke: colors[tone], "stroke-width": .6 })); };
+  for (let i = 1; i <= n; i++) {
+    const p = pointAt(end * i / n), g = flat ? 0 : (p[1] - prev[1]) / ((p[0] - prev[0]) || 1) * 100, c = g >= 9 ? 3 : g >= 6 ? 2 : g >= 3 ? 1 : 0;
+    const a = X(prev[0]).toFixed(1), b = X(p[0]).toFixed(1);
+    if (c !== tone) { flush(a); tone = c; x0 = a; run = `${a} ${Y(prev[1]).toFixed(1)}L`; }
+    run += `${b} ${Y(p[1]).toFixed(1)}L`;
+    prev = p;
+  }
+  flush(W);
+  const unit = metric ? 1000 : 1609.344, total = end / unit, every = [1, 2, 5, 10, 20, 25, 50, 100].find(k => total / k <= W / 90) || 200;
+  for (let k = 0; k <= total; k += every) {
+    const x = X(k * unit); if (x > W - 14 && k) break;
+    const t = svg("text", { x, y: H - 4, class: "axis", "text-anchor": k ? "middle" : "start" }); t.textContent = k ? num(k) : (metric ? "0 km" : "0 mi"); s.append(t);
+  }
+  const placed = ride.photos.map((p, i) => ({ i, d: p.d == null ? 0 : p.d }));
+  if (has) {
+    const cells = Math.max(1, Math.floor(W / (size + 8))), wide = W / cells, group = {};
+    for (const p of placed) (group[Math.min(cells - 1, Math.floor(X(p.d) / wide))] ||= []).push(p);
+    for (const c in group) {
+      const g = group[c], mid = g[g.length >> 1], x = c * wide + wide / 2, px = X(mid.d), py = Y(pointAt(mid.d)[1]);
+      s.append(svg("path", { d: `M${x} ${size}V${size + 8}L${px} ${Math.min(py, size + 20)}V${py}`, fill: "none", stroke: "var(--ink)", "stroke-width": 1.2 }), svg("circle", { cx: px, cy: py, r: 2.6, fill: "var(--ink)" }));
+      pin(g[0].i, x - size / 2, size, g.length);
+    }
+  }
+  plot.cursor = svg("g", { visibility: "hidden" });
+  plot.cursor.append(svg("line", { y1: size + 4, y2: base, stroke: "var(--ink)", "stroke-width": 1.5 }), svg("circle", { r: 6, fill: "var(--route)", stroke: "#fff", "stroke-width": 2.5 }));
+  s.append(plot.cursor);
+  readout();
+  if (at >= 0) mark(at);
+}
+
+function pin(i, x, size, n) {
+  const p = ride.photos[i], b = el("button", { title: clock(p.s), onclick: e => { e.stopPropagation(); go(i); } });
+  b.dataset.first = i; b.dataset.last = i + n - 1;
+  Object.assign(b.style, { left: x + "px", width: size + "px", height: size + "px" });
+  b.setAttribute("aria-label", (n > 1 ? n + " photos from " : "Photo at ") + clock(p.s));
+  const im = el("img", { src: thumb(p), alt: "", loading: "lazy" }); let k = i; im.onerror = () => { if (++k < i + Math.min(n, 12)) im.src = thumb(ride.photos[k]); else im.remove(); };
+  b.append(im); if (n > 1) b.append(el("span", { textContent: n }));
+  $("#pins").append(b);
+}
+
+function readout(text) {
+  $("#read").textContent = text || (ride.photos.length ? "Move along the profile to follow the ride. Click to see the nearest photo." : "Move along the profile to follow the ride.");
+}
+
+function cursor(d) {
+  if (!plot) return;
+  const p = pointAt(d), x = plot.X(d), y = plot.Y(p[1]);
+  plot.cursor.setAttribute("visibility", "visible");
+  const [l, c] = plot.cursor.children; l.setAttribute("x1", x); l.setAttribute("x2", x); c.setAttribute("cx", x); c.setAttribute("cy", y);
+  here.setLatLng([p[2], p[3]]).addTo(map);
+  let text = far(d) + " in, at " + clock(p[4]);
+  if (!plot.flat) {
+    const w = Math.min(150, plot.end / 4), a = pointAt(Math.max(0, d - w)), b = pointAt(Math.min(plot.end, d + w)), g = Math.round((b[1] - a[1]) / ((b[0] - a[0]) || 1) * 100);
+    text += ", " + high(p[1]) + " up" + (g > 0 ? ", climbing " + g + "%" : g < 0 ? ", descending " + -g + "%" : ", flat");
+  }
+  readout(text);
+}
+
+function under(e) { const r = $("#plot").getBoundingClientRect(); return Math.min(plot.end, Math.max(0, (e.clientX - r.left) / plot.W * plot.end)); }
+$("#plot").addEventListener("pointermove", e => { if (plot && !playing) cursor(under(e)); });
+$("#plot").addEventListener("pointerleave", () => { if (!plot || playing) return; if (at >= 0) mark(at); else { plot.cursor.setAttribute("visibility", "hidden"); here.remove(); readout(); } });
+$("#plot").addEventListener("click", e => {
+  if (!plot || !ride.photos.length) return;
+  const d = under(e); let best = 0;
+  ride.photos.forEach((p, i) => { if (p.d != null && Math.abs(p.d - d) < Math.abs((ride.photos[best].d ?? 1e12) - d)) best = i; });
+  stop(); go(best);
+});
+
+/* ---------- photo ---------- */
+const icon = d => { const s = svg("svg", { width: 34, height: 34, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 2.5, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" }); s.append(svg("path", { d })); return s; };
+
+function mark(i) {
+  const p = ride.photos[i];
+  for (const b of $("#pins").children) b.setAttribute("aria-current", String(i >= +b.dataset.first && i <= +b.dataset.last));
+  if (p.d != null) cursor(p.d);
+  const w = whereIs(p); if (w) { here.setLatLng(w).addTo(map); map.setView(w, Math.max(map.getZoom(), 12), { animate: false }); }
+}
+
+function view(i) {
+  const p = ride.photos[i], box = $("#photo"), first = at < 0;
+  at = i; box.hidden = false; $("#stage").classList.add("viewing");
+  if (first) map.invalidateSize({ animate: false });
+  const missing = () => pic.replaceWith(el("p", { className: "note", textContent: "Immich hasn't made a preview of this one yet. You can still open it in Immich." }));
+  const pic = p.video ? el("video", { controls: true, playsInline: true, poster: "/api/photo/" + p.id + "/preview", src: "/api/photo/" + p.id + "/video" }) : el("img", { src: "/api/photo/" + p.id + "/preview", alt: "Photo taken at " + clock(p.s) });
+  pic.onerror = missing;
+  const prev = el("button", { id: "prev", className: "step", onclick: () => { stop(); move(-1); } }, icon("M15 5l-7 7 7 7")), next = el("button", { id: "next", className: "step", onclick: () => { stop(); move(1); } }, icon("M9 5l7 7-7 7"));
+  prev.setAttribute("aria-label", "Previous photo"); next.setAttribute("aria-label", "Next photo"); prev.hidden = i === 0; next.hidden = i === ride.photos.length - 1;
+  const shut = el("button", { id: "close", onclick: () => { stop(); location.replace("#ride/" + ride.id); } }, icon("M15 5l-7 7 7 7"), "Map"); shut.firstChild.setAttribute("width", 18); shut.firstChild.setAttribute("height", 18);
+  const cap = el("div", { id: "caption" }, el("strong", { textContent: clock(p.s) }));
+  if (p.d != null) cap.append(el("span", { textContent: far(p.d) + " in" }));
+  cap.append(el("span", { textContent: num(i + 1) + " of " + num(ride.photos.length) }), el("a", { href: (location.protocol === "https:" && immich ? immich : "http://" + location.hostname + ":2283") + "/photos/" + p.id, target: "_blank", rel: "noopener", textContent: "Open in Immich" }));
+  box.replaceChildren(pic, prev, next, shut, cap);
+  mark(i);
+  for (const k of [1, 2]) { const q = ride.photos[i + k]; if (q && !q.video) new Image().src = "/api/photo/" + q.id + "/preview"; }
+}
+
+function closePhoto(refit = true) {
+  if (at < 0) return;
+  at = -1; $("#photo").hidden = true; $("#photo").replaceChildren(); $("#stage").classList.remove("viewing");
+  for (const b of $("#pins").children) b.removeAttribute("aria-current");
+  here.remove(); if (plot) plot.cursor.setAttribute("visibility", "hidden");
+  map.invalidateSize({ animate: false }); if (refit) { fit(oneRide); readout(); }
+}
+
+function move(n) { const i = at + n; if (i >= 0 && i < ride.photos.length) go(i); else stop(); }
+function stop() { clearInterval(playing); playing = null; $("#play").textContent = "Ride through the photos"; }
+$("#play").onclick = () => {
+  if (playing) return stop();
+  if (at < 0 || at === ride.photos.length - 1) go(0);
+  $("#play").textContent = "Pause";
+  playing = setInterval(() => { const v = $("#photo video"); if (!v || v.paused) move(1); }, 2500);
+};
+
+addEventListener("keydown", e => {
+  if (/INPUT|VIDEO/.test(e.target.tagName) || !ride || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === "ArrowRight" && ride.photos.length) { e.preventDefault(); stop(); at < 0 ? go(0) : move(1); }
+  if (e.key === "ArrowLeft" && at >= 0) { e.preventDefault(); stop(); move(-1); }
+  if (e.key === "Escape" && at >= 0) { stop(); location.replace("#ride/" + ride.id); }
+});
+
+/* ---------- pages ---------- */
+function busy(text) { $("#busy").hidden = !text; $("#busy").textContent = text || ""; }
+
+function home() {
+  stop(); closePhoto(false); ride = null;
+  $("#app").classList.remove("open"); $("#profile").hidden = true;
+  oneRide.remove(); here.remove(); busy(); heading(); drawList(); drawAll(); everyRide.addTo(map);
+  map.invalidateSize({ animate: false }); fit(everyRide);
+}
+
+function route() {
+  const m = location.hash.match(/^#ride\/(\d+)(?:\/([0-9a-f-]+))?$/);
+  if (m) openRide(+m[1], m[2] || null); else home();
+}
+
+function signIn() { $("#app").hidden = true; $("#login").hidden = false; $("#login input").focus(); }
+
+async function start() {
+  try {
+    $("#login").hidden = true; $("#app").hidden = false; map.invalidateSize({ animate: false });
+    busy("Matching your photos to your rides");
+    [rides, { immich }] = await Promise.all([api("/api/rides"), api("/api/config")]); busy(); drawWhere(); $("#units").textContent = metric ? "Use miles" : "Use kilometers"; drawList(); route();
+  } catch (e) { if (e.message !== "signed out") busy(e.message); }
+}
+
+$("#login form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const f = e.target, b = f.querySelector("button"); b.disabled = true; $("#login-error").textContent = "";
+  try { await api("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: f.email.value, password: f.password.value }) }); f.reset(); start(); }
+  catch (x) { $("#login-error").textContent = x.message; }
+  b.disabled = false;
+});
+$("#logout").onclick = async () => { await api("/api/logout", { method: "POST" }).catch(() => {}); rides = []; ride = null; location.hash = ""; signIn(); };
+$("#back").onclick = () => { location.hash = ""; };
+$("#side h1").onclick = () => { location.hash = ""; };
+$("#search").oninput = refresh;
+$("#where").onchange = e => { where = e.target.value; if (ride) location.hash = ""; else refresh(); };
+$("#group").onclick = () => { byCountry = !byCountry; try { localStorage.setItem("group", byCountry ? "country" : "year"); } catch {} drawWhere(); drawList(); };
+for (const b of document.querySelectorAll(".which button")) b.onclick = () => {
+  show = b.dataset.show; limit = 150;
+  for (const c of document.querySelectorAll(".which button")) c.setAttribute("aria-pressed", String(c === b));
+  refresh();
+};
+$("#units").onclick = () => { metric = !metric; try { localStorage.setItem("units", metric ? "km" : "mi"); } catch {} $("#units").textContent = metric ? "Use miles" : "Use kilometers"; heading(); drawList(); if (ride) drawProfile(); };
+addEventListener("hashchange", () => { if (rides.length) route(); });
+let wait; addEventListener("resize", () => { clearTimeout(wait); wait = setTimeout(() => { map.invalidateSize({ animate: false }); if (ride) drawProfile(); }, 120); });
+start();
