@@ -496,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
         with open(full, "rb") as f:
             body = f.read()
         ext = os.path.splitext(full)[1]
-        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if ext == ".html" else "max-age=604800")])
+        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js") else "max-age=604800")])
 
     def media(self, token, id, size):
         h = dict(auth(token), **{"Accept-Encoding": "identity"})
