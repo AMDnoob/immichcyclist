@@ -1,18 +1,53 @@
 // The owner's window for sharing a country: choose rides, look at a preview, publish, stop.
-let box = null, country, t, state, timer, kept, added;
+let box = null, country, t, state, timer, kept, added, shots, picks;
+// shots: { ride: [photo] } once loaded. picks: the photos to put on the page.
 
 export function close() { clearTimeout(timer); if (box) { box.remove(); box = null; } }
 
 export async function open(where, helpers) {
   close();
-  country = where; t = helpers; kept = null; added = new Set();
+  country = where; t = helpers; kept = null; added = new Set(); shots = null; picks = null;
   box = t.el("dialog", { id: "sharing" }); box.setAttribute("aria-label", "Share your rides");
   box.addEventListener("close", close);
   document.body.append(box);
   box.append(t.el("form", {}, head(), t.el("p", { textContent: "Looking for your rides" })));
   box.showModal();
   try { state = await t.api("/api/share?country=" + encodeURIComponent(country)); draw(); }
-  catch (e) { if (box) box.querySelector("p").textContent = e.message; }
+  catch (e) { if (box) box.querySelector("p").textContent = e.message; return; }
+  if (state.rides.some(r => r.file)) findShots();
+}
+
+async function findShots() {
+  const mine = box;
+  try { shots = await t.api("/api/share/photos?country=" + encodeURIComponent(country)); } catch { shots = null; }
+  if (box === mine && box) { const old = box.querySelector("#shots"); if (old) old.replaceWith(photos()); }
+}
+
+// Photos to put on the page, by ride. None are chosen until you choose them.
+function photos() {
+  const { el, num } = t, all = el("div", { id: "shots" }), title = el("span", { className: "name", textContent: "Photos" }), tally = el("span", { className: "quiet" });
+  if (!shots) { all.append(title, el("p", { className: "quiet", textContent: "Looking for your photos" })); return all; }
+  const ticked = new Set([...box.querySelectorAll("input[name=ride]:checked")].map(b => b.value)), rides = state.rides.filter(r => (shots[r.id] || []).length && ticked.has(String(r.id)));
+  const open_ = new Set([...box.querySelectorAll("#shots details[open]")].map(d => d.dataset.ride)), marks = [];
+  const count = () => { let n = 0, of = 0; for (const f of marks) { const [a, b] = f(); n += a; of += b; } tally.textContent = num(n) + " of " + num(of) + " chosen"; };
+  all.append(el("div", { className: "row" }, title, tally,
+    rides.length ? el("button", { type: "button", className: "link", textContent: "Pick 5 from each ride", onclick: () => { for (const r of rides) { const p = shots[r.id]; p.forEach(x => picks.delete(x)); for (let k = 0; k < Math.min(5, p.length); k++) picks.add(p[Math.floor((k + .5) * p.length / Math.min(5, p.length))]); } redo(); } }) : "",
+    rides.length ? el("button", { type: "button", className: "link", textContent: "None", onclick: () => { for (const r of rides) shots[r.id].forEach(x => picks.delete(x)); redo(); } }) : ""));
+  const redo = () => all.replaceWith(photos());
+  if (!rides.length) all.append(el("p", { className: "quiet", textContent: "The rides you've ticked have no photos in Immich." }));
+  const list = el("div", { className: "shot-rides" });
+  for (const r of rides) {
+    const p = shots[r.id], said = el("span", { className: "quiet" }), grid = el("div", { className: "grid" }), d = el("details", {}, el("summary", {}, r.name + "  ", said), grid);
+    d.dataset.ride = r.id;
+    marks.push(() => { const n = p.filter(x => picks.has(x)).length; said.textContent = num(n) + " of " + num(p.length); return [n, p.length]; });
+    const fill = () => { if (grid.children.length) return; p.forEach((x, k) => grid.append(el("label", {}, el("input", { type: "checkbox", checked: picks.has(x), onchange: e => { e.target.checked ? picks.add(x) : picks.delete(x); count(); } }), el("img", { src: "/api/photo/" + x + "/thumbnail", alt: "Photo " + (k + 1) + " from " + r.name, loading: "lazy" })))); };
+    d.ontoggle = () => { if (d.open) fill(); };
+    if (open_.has(String(r.id))) { d.open = true; fill(); }
+    list.append(d);
+  }
+  if (rides.length) all.append(list, el("p", { className: "quiet", textContent: "Photos taken where a ride is hidden are left out. The copies on the page don't say when or where they were taken, but check what the pictures themselves show, like house numbers and people who may not want to be on a public page." }));
+  count();
+  return all;
 }
 
 const head = () => t.el("div", { className: "row" }, t.el("h2", { textContent: "Share your rides in " + t.the(country) }), t.el("button", { type: "button", className: "link", textContent: "Close", onclick: close }));
@@ -42,6 +77,7 @@ function draw() {
   }
 
   const last = kept || state.draft || state.live, chosen = last ? new Set(last.ids) : null;
+  picks ||= new Set(last && last.photos || []);
   form.append(el("label", {}, el("span", { className: "name", textContent: "Page title" }), el("input", { type: "text", name: "title", maxLength: 90, value: last ? last.title : "Cycling in " + t.the(country) })));
 
   // Rides that aren't public on Strava start unticked
@@ -50,23 +86,25 @@ function draw() {
     el("span", {}, r.name, el("span", { className: "quiet", textContent: "  " + t.day(r.local, { month: "short", day: "numeric", year: "numeric" }) + (open_(r) ? "" : r.who === "followers_only" ? ", followers only on Strava" : r.who === "only_me" ? ", private on Strava" : ", check that it's public") })),
     el("span", { className: "quiet", textContent: t.far(r.dist) })));
   const tally = el("span", { className: "quiet" }), boxes = () => [...list.querySelectorAll("input")];
-  const count = () => { tally.textContent = num(boxes().filter(b => b.checked).length) + " of " + num(ready.length) + " chosen"; };
+  const count = () => { tally.textContent = num(boxes().filter(b => b.checked).length) + " of " + num(ready.length) + " chosen"; const old = form.querySelector("#shots"); if (old) old.replaceWith(photos()); };
   list.addEventListener("change", count); count();
   const missing = state.rides.length - ready.length;
   form.append(el("div", {}, el("div", { className: "row" }, el("span", { className: "name", textContent: "Rides" }), tally,
       el("button", { type: "button", className: "link", textContent: "All or none", onclick: () => { const on = boxes().some(b => !b.checked); boxes().forEach(b => { b.checked = on; }); count(); } })), list,
     missing ? el("details", { open: added.size > 0 }, el("summary", { textContent: `Add ${num(missing)} more ${missing === 1 ? "ride" : "rides"}` }), ...adding()) : ""));
 
+  form.append(photos());
   const trim = el("select", { name: "trim" }, ...[[0, "Nothing"], [200, "At least 200 meters"], [500, "At least 500 meters"], [1000, "At least 1 kilometer"], [2000, "At least 2 kilometers"]].map(([v, x]) => el("option", { value: v, textContent: x })));
   trim.value = String(last ? last.trim : 500);
   form.append(el("label", {}, el("span", { className: "name", textContent: "Hide around each ride's start and finish" }), trim),
     el("label", { className: "pick" }, el("input", { type: "checkbox", name: "names", checked: last ? last.names : true }), "Show ride names"),
-    el("p", { className: "quiet", textContent: "Places where your rides often start or finish, like home, are always hidden for at least 1 kilometer around, on every ride. Dates, times, speeds, photos and heart rate are never on the page." }));
+    el("p", { className: "quiet", textContent: "Places where your rides often start or finish, like home, are always hidden for at least 1 kilometer around, on every ride. Dates, times, speeds and heart rate are never on the page." }));
 
   const make = el("button", { type: "button", className: state.draft ? "second" : "main-button", textContent: state.draft ? "Update the preview" : "Make a preview", onclick: () => act("build", {
-    title: form.elements.title.value, ids: boxes().filter(b => b.checked).map(b => +b.value), names: form.elements.names.checked, trim: +trim.value }) });
+    title: form.elements.title.value, ids: boxes().filter(b => b.checked).map(b => +b.value), names: form.elements.names.checked, trim: +trim.value,
+    photos: shots ? Object.entries(shots).filter(([id]) => boxes().some(b => b.checked && b.value === id)).flatMap(([, p]) => p.filter(x => picks.has(x))) : [...picks] }) });
   if (state.draft) form.append(el("div", { className: "live" }, el("strong", { textContent: "Your preview is ready. Only you can see it." }),
-    el("p", { textContent: `It has ${num(state.draft.rides)} ${state.draft.rides === 1 ? "ride" : "rides"}. Check that your home and anywhere else private is hidden. Once published, anyone with the link can see and download these routes, and copies they save can't be taken back.` }),
+    el("p", { textContent: `It has ${num(state.draft.rides)} ${state.draft.rides === 1 ? "ride" : "rides"}${state.draft.shown ? ` and ${num(state.draft.shown)} ${state.draft.shown === 1 ? "photo" : "photos"}` : ""}.${state.draft.left ? ` ${num(state.draft.left)} of the photos you chose ${state.draft.left === 1 ? "was" : "were"} taken where a ride is hidden, so ${state.draft.left === 1 ? "it's" : "they're"} left out.` : ""}${state.draft.failed ? ` ${num(state.draft.failed)} didn't load from Immich. Update the preview to try again.` : ""} Check that your home and anywhere else private is hidden. Once published, anyone with the link can see and download these routes${state.draft.shown ? " and photos" : ""}, and copies they save can't be taken back.` }),
     el("div", { className: "acts" }, el("a", { className: "second", href: link(true), target: "_blank", rel: "noopener", textContent: "Open the preview" }),
       el("button", { type: "button", className: "main-button", textContent: state.public ? "Publish the changes" : "Publish", onclick: () => act("publish") }))));
   form.append(el("div", { className: "acts" }, make), said);
@@ -105,7 +143,7 @@ async function send(files) {
   }
   try { state = await t.api("/api/share?country=" + encodeURIComponent(country)); } catch {}
   if (!box) return;
-  draw();
+  draw(); findShots();
   const rides = n => n === 1 ? "1 ride" : n + " rides", said = box.querySelector("#said");
   said.textContent = [good ? `Added ${rides(good)}.` : "", elsewhere ? `Added ${rides(elsewhere)} from another country.` : "", ...bad].filter(Boolean).join(" ");
   said.scrollIntoView({ block: "nearest" });
@@ -125,7 +163,7 @@ async function act(what, more = {}) {
 
 function watch() {
   const j = state.job;
-  lock(j.roads ? "Joining the roads" : `Reading your rides: ${t.num(j.done)} of ${t.num(j.total)}`);
+  lock(j.roads ? "Joining the roads" : j.photos ? `Adding photos: ${t.num(j.done)} of ${t.num(j.total)}` : `Reading your rides: ${t.num(j.done)} of ${t.num(j.total)}`);
   timer = setTimeout(async () => {
     try { state = await t.api("/api/share?country=" + encodeURIComponent(country)); } catch { return box && watch(); }
     if (!box) return;

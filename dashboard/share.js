@@ -27,7 +27,7 @@ function line(s) {                         // Google's encoded polyline format
 function meters(a, b) { return Math.hypot((a[0] - b[0]) * 110574, (a[1] - b[1]) * 111320 * Math.cos((a[0] + b[0]) * Math.PI / 360)); }
 
 /* ---------- map ---------- */
-let map, rides = [], picked, here;
+let map, rides = [], picked, here, pins;
 function drawMap() {
   map = L.map("map", { preferCanvas: true, zoomSnap: .5 }).setView([30, 0], 2);
   L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' }).addTo(map);
@@ -35,10 +35,44 @@ function drawMap() {
   rides = data.rides.map((r, n) => L.polyline(r.lines.map(line), { color: "#d6006c", weight: 3, opacity: .6 }).bindTooltip(el("span", { textContent: r.name }), { sticky: true }).on("click", () => { if (tab === "rides") location.hash = "ride-" + (n + 1); }).addTo(all));
   rides.all = all.addTo(map);
   picked = L.featureGroup().addTo(map);
+  pins = L.featureGroup();
   here = L.marker([0, 0], { icon: L.divIcon({ className: "", html: '<div class="here"></div>', iconSize: [18, 18] }), interactive: false, keyboard: false, zIndexOffset: 1000 });
   map.on("click", e => { if (tab === "plan") place(e.latlng); });
   fit(all);
 }
+// A dot for each photo: of every ride, or just the chosen one
+function dots() {
+  pins.clearLayers();
+  if (tab !== "rides") return pins.remove();
+  data.rides.forEach((r, n) => { if (chosen == null || chosen === n) shots(n).forEach((p, k) => L.circleMarker([p[1], p[2]], { radius: chosen == null ? 5 : 7, color: "#14304a", weight: 2, fillColor: "#fff", fillOpacity: 1 }).on("click", e => { L.DomEvent.stop(e); look(n, k); }).addTo(pins)); });
+  pins.addTo(map).bringToFront();
+}
+const shots = n => data.rides[n].photos || [];     // [[name, lat, lon, meters along, width, height]]
+const photo = (p, small) => `${base}/p/${p[0]}${small ? "s" : ""}.jpg${draft ? "?draft" : ""}`;
+
+/* ---------- photos ---------- */
+let seen = null;                           // { n, k }: the photo being looked at
+function strip() {
+  const box = $("#strip"), P = chosen == null || tab !== "rides" ? [] : shots(chosen);
+  box.hidden = !P.length;
+  box.replaceChildren(...P.map((p, k) => el("button", { type: "button", onclick: () => look(chosen, k), onmouseenter: () => here.setLatLng([p[1], p[2]]).addTo(map), onmouseleave: () => here.remove() }, el("img", { src: photo(p, true), alt: "Photo " + (k + 1) + " of " + P.length, loading: "lazy" }))));
+  box.scrollLeft = 0;
+}
+function look(n, k) {
+  const P = shots(n), p = P[k], box = $("#look"), im = $("#look img");
+  seen = { n, k };
+  im.width = p[4]; im.height = p[5]; im.src = photo(p); im.alt = "Photo " + (k + 1) + " of " + P.length + " from " + data.rides[n].name;
+  $("#look p").textContent = data.rides[n].name + ", " + far(p[3]) + " in";
+  $("#prev").disabled = !k; $("#next").disabled = k === P.length - 1;
+  for (const q of [P[k + 1], P[k - 1]]) if (q) new Image().src = photo(q);
+  if (!box.open) box.showModal();
+}
+const step = d => { if (seen && shots(seen.n)[seen.k + d]) look(seen.n, seen.k + d); };
+$("#prev").onclick = () => step(-1); $("#next").onclick = () => step(1); $("#shut").onclick = () => $("#look").close();
+$("#look").onclick = e => { if (e.target === e.currentTarget) e.target.close(); };
+$("#look").onkeydown = e => { const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (d) { e.preventDefault(); step(d); } };
+$("#look").onclose = () => { seen = null; };
+
 function fit(layer) { const b = layer.getBounds(); if (b.isValid()) map.fitBounds(b, { padding: [30, 30], animate: false }); }
 
 /* ---------- rides ---------- */
@@ -46,7 +80,8 @@ function list() {
   const by = $("#order select").value, order = data.rides.map((_, n) => n), R = data.rides;
   order.sort((a, b) => by === "name" ? R[a].name.localeCompare(R[b].name) : by === "short" ? R[a].dist - R[b].dist : R[b][by] - R[a][by]);
   $("#rides").replaceChildren(...order.map(n => {
-    const b = el("button", { onclick: () => { location.hash = "ride-" + (n + 1); } }, el("strong", { textContent: R[n].name }), el("span", { textContent: far(R[n].dist) + (R[n].climb ? ", " + high(R[n].climb) + " of climbing" : "") }));
+    const b = el("button", { onclick: () => { location.hash = "ride-" + (n + 1); } }, shots(n).length ? el("img", { src: photo(shots(n)[shots(n).length >> 1], true), alt: "", loading: "lazy" }) : "",
+      el("strong", { textContent: R[n].name }), el("span", { textContent: far(R[n].dist) + (R[n].climb ? ", " + high(R[n].climb) + " of climbing" : "") + (shots(n).length ? ", " + num(shots(n).length) + (shots(n).length === 1 ? " photo" : " photos") : "") }));
     if (n === chosen) b.setAttribute("aria-current", "true");
     return el("li", {}, b);
   }));
@@ -86,12 +121,13 @@ function climb(segs) {                     // ignores wiggles under 3 meters
 }
 
 function show() {
-  const foot = $("#foot"), was = foot.hidden;
+  const foot = $("#foot"), was = foot.offsetHeight;
   foot.hidden = !path || path.points.length < 2;
-  if (was !== foot.hidden) map.invalidateSize({ animate: false });
+  strip();
+  if (was !== foot.offsetHeight) map.invalidateSize({ animate: false });
   picked.clearLayers(); here.remove();
-  if (foot.hidden) return;
-  mark(); profile();
+  if (!foot.hidden) { mark(); profile(); }
+  dots();
 }
 function mark() {
   const segs = pieces(), whole = part[0] === 0 && part[1] === 1, P = path.points, d = segs.reduce((s, q) => s + q[q.length - 1][3] - q[0][3], 0), up = climb(segs);

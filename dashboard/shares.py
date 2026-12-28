@@ -6,12 +6,15 @@ the browser. The API is only used to tell which ride is which.
 
 A public page is a folder of finished files. Visitors get those files and nothing else.
 Starts, finishes and places you often set out from are cut away before anything is written.
+Photos go on a page only if you choose them. They're saved as new pictures, without the date, place or camera in the originals.
 """
 import gzip, hashlib, hmac, html, io, json, math, os, re, secrets, shutil, struct, threading, time
 import csv
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
+from PIL import Image, ImageOps
 
 STATE = os.environ.get("STATE_DIR", "/state")
 HOME = os.environ.get("SHARES_DIR", "/shares")
@@ -20,6 +23,7 @@ OWN = os.path.join(HOME, "files")
 MOST = 60_000_000      # bytes in one ride file
 OFTEN = 5              # this many starts and finishes in one spot make it a place to hide on every ride
 WIDE = 1000            # meters hidden around those places, at least
+PHOTOS = 500           # the most photos on one page
 GAP = 400              # meters without a position: treated as a break, not a straight road
 STEP = 9               # meters between the places a ride is compared with the road network, about half the 18 it takes to be the same road
 ID = r"[a-z0-9\-]{1,40}-[\w\-]{12}"
@@ -115,16 +119,16 @@ def positions(data):
 
 
 def grid(points):
-    p = np.array([(q[0], q[1], np.nan if q[2] is None else q[2]) for q in points], float).reshape(-1, 3)
+    p = np.array([(q[0], q[1], np.nan if q[2] is None else q[2], q[3] or np.nan) for q in points], float).reshape(-1, 4)
     return p[(np.abs(p[:, 0]) <= 90) & (np.abs(p[:, 1]) <= 180) & ((p[:, 0] != 0) | (p[:, 1] != 0))]
 
 
 def read_file(name):
-    """A ride from your download: array of (lat, lon, altitude). Rides added one at a time are in own/."""
+    """A ride from your download: array of (lat, lon, altitude, time). Rides added one at a time are in own/."""
     root = os.path.realpath(OWN if name.startswith("own/") else EXPORT)
     full = os.path.realpath(os.path.join(root, name.removeprefix("own/")))
     if not full.startswith(root + os.sep):
-        return np.zeros((0, 3))
+        return np.zeros((0, 4))
     with open(full, "rb") as f:
         data = f.read()
     if data[:2] == b"\x1f\x8b":
@@ -272,7 +276,7 @@ def often(ends):
 
 
 def cut(p, circles):
-    """What's left of a ride outside the hidden circles: [array of (lat, lon, alt)]"""
+    """What's left of a ride outside the hidden circles: [array of (lat, lon, alt, time)]"""
     if len(p) < 2:
         return []
     gone = np.zeros(len(p), bool)
@@ -481,12 +485,44 @@ def write(folder, name, data):
         f.write(gzip.compress(json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode(), 6))
 
 
+def placed(photos, pieces, circles):
+    """Where on a shared ride each photo was taken: [(photo, lat, lon, meters along)]. Photos from the hidden parts are left out."""
+    out, before = [], 0.0
+    for p in pieces:
+        d, t = length(p), p[:, 3]
+        known = ~np.isnan(t)
+        if known.sum() > 1:
+            for photo in photos:
+                if not t[known][0] <= photo["when"] <= t[known][-1]:
+                    continue
+                at = np.interp(photo["when"], t[known], np.nonzero(known)[0])
+                lat, lon, along = (float(np.interp(at, np.arange(len(p)), v)) for v in (p[:, 0], p[:, 1], d))
+                spots = np.array([(lat, lon)] + ([(photo["lat"], photo["lon"])] if photo.get("lat") is not None and photo.get("lon") is not None else []))
+                if not any((away(spots, c) < r).any() for c, r in circles):
+                    out.append((photo, lat, lon, before + along))
+        before += d[-1]
+    return out
+
+
+def picture(data, folder, name):
+    """Saves a photo in two sizes with nothing in the file but the picture. Returns (width, height)."""
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    colors = im.info.get("icc_profile")
+    clean = Image.new("RGB", im.size, "white")
+    clean.paste(im.convert("RGB"))
+    for end, most, quality in (("", 1600, 84), ("s", 360, 78)):
+        clean.thumbnail((most, most), Image.LANCZOS)
+        clean.save(os.path.join(folder, "p", f"{name}{end}.jpg"), "JPEG", quality=quality, optimize=True, progressive=True, **({"icc_profile": colors} if colors else {}))
+        size = size if end else clean.size
+    return size
+
+
 def find(country):
     return next(((i, s) for i, s in index().items() if s["country"] == country), (None, None))
 
 
-def build(country, ids, title, names, trim, ends, job):
-    """Writes a draft. ends: {ride: its start and finish} for all your rides, for finding the places to hide."""
+def build(country, ids, title, names, trim, ends, photos, fetch, job):
+    """Writes a draft. photos: {ride: the photos you chose}. fetch: gets a photo from Immich. ends: {ride: its start and finish} for all your rides, for finding the places to hide."""
     files, key = exported(), secret()
     rides, loaded = [], []
     for id in ids:
@@ -513,7 +549,8 @@ def build(country, ids, title, names, trim, ends, job):
     draft = os.path.join(folder, "draft.new")
     shutil.rmtree(draft, ignore_errors=True)
     os.makedirs(os.path.join(draft, "r"))
-    touched = 0
+    os.makedirs(os.path.join(draft, "p"))
+    touched, shots = 0, []
     for id, points in loaded:
         own = [(nudge(key, f"{id} {e}", points[e][:2], trim * .4), trim * 1.4) for e in (0, -1)] if trim else []
         whole = length(points)[-1]
@@ -527,11 +564,33 @@ def build(country, ids, title, names, trim, ends, job):
         name = files[id][0].strip()[:120] if names else ""
         fine = [thin(p, 4) for p in pieces]
         write(draft, f"r/{n}.json", {"pieces": [{"line": encode(p), "alt": alts(p)} for p in fine]})
-        rides.append({"name": name or f"Ride {n + 1}", "dist": round(dist), "climb": round(climb), "lines": [encode(thin(p, 20)) for p in pieces]})
+        rides.append({"name": name or f"Ride {n + 1}", "dist": round(dist), "climb": round(climb), "lines": [encode(thin(p, 20)) for p in pieces], "photos": []})
+        shots += [(rides[-1], *x) for x in placed(photos.get(id, []), pieces, own + hidden)]
         everything += pieces
         total += dist; up += climb
     if not rides:
         raise ShareError("Nothing is left of those rides after hiding their starts and finishes. Hide a smaller distance or pick longer rides.")
+    if shots:
+        job.update(done=0, total=len(shots), photos=True)
+
+        def one(shot):
+            ride, photo, lat, lon, along = shot
+            name, size = secrets.token_hex(6), None                            # a new name each time, so nothing old is shown from a browser's memory
+            try:
+                size = picture(fetch(photo["id"]), draft, name)
+            except (OSError, ValueError, Image.DecompressionBombError) as e:
+                print("share: a photo didn't load:", type(e).__name__, flush=True)
+            job["done"] += 1
+            return size and (ride, [name, round(lat, 5), round(lon, 5), round(along), *size])
+        with ThreadPoolExecutor(4) as pool:
+            for got in pool.map(one, shots):
+                if got:
+                    got[0]["photos"].append(got[1])
+        if not any(r["photos"] for r in rides):
+            raise ShareError("None of the photos could be fetched from Immich. Check that it's running, then try again.")
+        for r in rides:
+            r["photos"].sort(key=lambda p: p[3])
+    shown, asked = sum(len(r["photos"]) for r in rides), sum(len(v) for v in photos.values())
     same = {}
     for r in reversed(rides):                                                  # oldest first: Morning Ride 1, 2, 3
         same.setdefault(r["name"], []).append(r)
@@ -539,12 +598,12 @@ def build(country, ids, title, names, trim, ends, job):
         for k, r in enumerate(group if len(group) > 1 else []):
             r["name"] = f"{r['name']} {k + 1}"
     job["roads"] = True
-    write(draft, "roads.json", roads(everything))
+    write(draft, "roads.json", roads([p[:, :3] for p in everything]))
     write(draft, "index.json", {"title": title, "country": country, "rides": rides, "dist": round(total), "climb": round(up), "gaps": bool(touched)})
     with lock:
         all_ = index()
         share = all_.get(id_, share)
-        share.update(draft={"title": title, "names": names, "trim": trim, "ids": ids, "rides": len(rides), "hidden": len(hidden), "at": time.time()})
+        share.update(draft={"title": title, "names": names, "trim": trim, "ids": ids, "rides": len(rides), "hidden": len(hidden), "photos": [p["id"] for v in photos.values() for p in v], "shown": shown, "left": asked - len(shots), "failed": len(shots) - shown, "at": time.time()})
         shutil.rmtree(os.path.join(folder, "draft"), ignore_errors=True)
         os.replace(draft, os.path.join(folder, "draft"))
         all_[id_] = share
@@ -594,14 +653,15 @@ def stop(country):
 
 
 def page(id, name, draft):
-    """A finished file of a page, compressed, or None."""
-    if not re.fullmatch(ID, id) or not re.fullmatch(r"(index|roads|r/\d{1,5})\.json", name):
+    """A finished file of a page, or None. Everything but photos is compressed."""
+    photo = re.fullmatch(r"p/[0-9a-f]{12}s?\.jpg", name)
+    if not re.fullmatch(ID, id) or not (photo or re.fullmatch(r"(index|roads|r/\d{1,5})\.json", name)):
         return None
     share = index().get(id)
     if not share or not (draft or share.get("public")):
         return None
     try:
-        with open(os.path.join(HOME, id, "draft" if draft else "live", name + ".gz"), "rb") as f:
+        with open(os.path.join(HOME, id, "draft" if draft else "live", name + ("" if photo else ".gz")), "rb") as f:
             return f.read()
     except OSError:
         return None

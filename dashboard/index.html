@@ -104,6 +104,18 @@ button { cursor: pointer; }
 #sharing .drop.over, #sharing .drop:hover { background: var(--mist); }
 #sharing .drop:focus-within { outline: 3px solid var(--route); outline-offset: 2px; }
 #sharing .drop input { position: absolute; opacity: 0; inset: 0; width: 100%; height: 100%; cursor: pointer; }
+#sharing #shots { display: grid; gap: 8px; }
+#sharing #shots .name { margin: 0; margin-right: auto; }
+#sharing .shot-rides { max-height: 380px; overflow-y: auto; border: 1.5px solid var(--line); border-radius: 4px; padding: 4px 10px; }
+#sharing .shot-rides details { margin: 0; padding: 6px 0; }
+#sharing .shot-rides summary { font-weight: 400; overflow-wrap: anywhere; }
+#sharing .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; }
+#sharing .grid label { position: relative; aspect-ratio: 4 / 3; background: var(--mist); cursor: pointer; border-radius: 3px; overflow: hidden; }
+#sharing .grid img { width: 100%; height: 100%; object-fit: cover; display: block; }
+#sharing .grid input { position: absolute; top: 6px; left: 6px; width: 20px; height: 20px; z-index: 1; }
+#sharing .grid label:has(:checked) { box-shadow: 0 0 0 3px var(--route); }
+#sharing .grid label:has(:checked) img { opacity: .8; }
+#sharing .grid label:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 2px; }
 #sharing details { margin-top: 10px; }
 #sharing details > * + * { margin-top: 10px; }
 #sharing summary { cursor: pointer; font-weight: 650; }
@@ -257,6 +269,6 @@ button { cursor: pointer; }
 </div>
 
 <script src="/leaflet/leaflet.js"></script>
-<script src="/app.js?v=10"></script>
+<script src="/app.js?v=11"></script>
 </body>
 </html>

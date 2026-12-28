@@ -611,7 +611,19 @@ def share_status(country):
             "live": share and share.get("live"), "draft": share and share.get("draft"), "job": job}
 
 
-def share_do(want):
+def ride_photos(token, country):
+    """The photos taken on each ride that can be shared: {ride id: [photo]}. Videos aren't shared."""
+    rides, mine = rides_sorted(), {r["id"] for r in share_status(country)["rides"] if r["file"]}
+    starts, out = [r["start"] for r in rides], {}
+    for p in all_photos(token):
+        k = bisect.bisect_right(starts, p["when"])                             # overlapping activities: same choice as in the list
+        id = next((x["id"] for x in reversed(rides[max(0, k - 4):k]) if p["when"] <= x["end"]), None)
+        if id in mine and not p["video"]:
+            out.setdefault(id, []).append(p)
+    return out
+
+
+def share_do(token, want):
     country, do = str(want["country"]), want.get("do")
     if do == "build":
         mine = {r["id"] for r in share_status(country)["rides"] if r["file"]}
@@ -624,7 +636,17 @@ def share_do(want):
             if p:
                 ends[r["id"]] = [p[0], p[-1]]
         trim = min(5000, max(0, int(want.get("trim", 500))))
-        shares.start(country, ids, prints.clean(want.get("title", ""), 90) or country, bool(want.get("names")), trim, ends)
+        chosen, photos = {str(x) for x in want.get("photos") or []}, {}
+        if len(chosen) > shares.PHOTOS:
+            raise shares.ShareError(f"A page can have up to {shares.PHOTOS} photos. You've chosen {len(chosen)}.")
+        if chosen:
+            photos = {id: [p for p in v if p["id"] in chosen] for id, v in ride_photos(token, country).items() if id in ids}
+
+        def fetch(id):
+            r = requests.get(f"{IMMICH}/assets/{id}/thumbnail?size=preview", headers=auth(token), timeout=60)
+            r.raise_for_status()
+            return r.content
+        shares.start(country, ids, prints.clean(want.get("title", ""), 90) or country, bool(want.get("names")), trim, ends, photos, fetch)
     elif do == "publish":
         shares.publish(country)
     elif do == "stop":
@@ -812,9 +834,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if "application/json" not in self.headers.get("Content-Type", ""):
                 return self.send({"error": "not found"}, 404)
-            if not allowed(self.token()):
+            token = self.token()
+            if not allowed(token):
                 return self.send({"error": "sign in"}, 401)
-            self.send(share_do(json.loads(body)))
+            self.send(share_do(token, json.loads(body)))
         except shares.ShareError as e:
             self.send({"error": str(e)}, 422)
         except (ValueError, KeyError, TypeError, AttributeError):
@@ -852,6 +875,8 @@ class Handler(BaseHTTPRequestHandler):
         if name:
             if not data:
                 return self.send({"error": "not found"}, 404)
+            if name.endswith(".jpg"):
+                return self.send(data, kind="image/jpeg", extra=[("Cache-Control", "private, max-age=86400")])
             packed = "gzip" in self.headers.get("Accept-Encoding", "")
             return self.send(data if packed else gzip.decompress(data), kind="application/json", packed=packed, extra=[("Cache-Control", "private, no-cache"), ("Vary", "Accept-Encoding")])
         with open(os.path.join(WEB, "share.html"), encoding="utf-8") as f:
@@ -893,7 +918,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.oauth_finish()
             if path == "/api/signin":
                 return self.send(signin(), extra=[("Cache-Control", "no-store")])
-            m = re.fullmatch(rf"/share/({shares.ID})(?:/([\w/]+\.json))?", path)
+            m = re.fullmatch(rf"/share/({shares.ID})(?:/([\w/]+\.(?:json|jpg)))?", path)
             if m:
                 return self.shared(m[1], m[2])
             if not path.startswith("/api/"):
@@ -910,6 +935,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(everyone(token))
             if path == "/api/share":
                 return self.send(share_status(parse_qs(urlsplit(self.path).query).get("country", [""])[0]))
+            if path == "/api/share/photos":
+                return self.send({k: [p["id"] for p in v] for k, v in ride_photos(token, parse_qs(urlsplit(self.path).query).get("country", [""])[0]).items()})
             m = re.fullmatch(r"/api/rides/(\d+)", path)
             if m:
                 d = ride_detail(token, int(m[1]))

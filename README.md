@@ -85,7 +85,8 @@ Nothing is public until you publish. What a page leaves out:
 
 - The area around each ride's start and finish, at least 500 meters unless you change it.
 - At least 1 kilometer around any place where your rides start or finish five times or more, on every ride. The hidden circles are off-center, so they don't point at your door.
-- Dates, times, speeds, heart rate, photos and Strava links.
+- Dates, times, speeds, heart rate and Strava links.
+- Photos, unless you choose them. Chosen photos are saved as new files without a date, place or camera, and any taken in the hidden areas are left out. Videos can't be shared.
 - Rides that aren't public on Strava, unless you tick them yourself.
 
 Check the preview anyway. A place you started from fewer than five times is only hidden on the rides that started or finished there. Set `DASHBOARD_PUBLIC_URL` in `.env` to your dashboard's web address, so the links you copy work for other people.
