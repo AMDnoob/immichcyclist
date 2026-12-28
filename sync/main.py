@@ -105,7 +105,7 @@ class Strava:
         name = f"activities-{i}.json"
         known = load(name, {})
         params, page = {"per_page": 200}, 1
-        if known and all("dist" in a for a in known.values()):
+        if known and all("dist" in a and "who" in a for a in known.values()):
             params["after"] = int(time.time() - 60 * 86400)
         while True:
             batch = self.get("/athlete/activities", page=page, **params) or []
@@ -115,12 +115,14 @@ class Strava:
                                            "start": utc(a["start_date"]), "end": utc(a["start_date"]) + a["elapsed_time"],
                                            "local": a.get("start_date_local"), "dist": a.get("distance") or 0,
                                            "climb": a.get("total_elevation_gain") or 0, "moving": a.get("moving_time") or 0,
-                                           "line": (a.get("map") or {}).get("summary_polyline") or ""}
+                                           "line": (a.get("map") or {}).get("summary_polyline") or "",
+                                           "who": a.get("visibility") or ("only_me" if a.get("private") else None)}      # who can see it on Strava
             if len(batch) < 200:
                 break
             page += 1
         for a in known.values():
             a.setdefault("dist", 0)
+            a.setdefault("who", "only_me")                                     # gone from Strava: treat as private
         save(name, known)
         return sorted(known.values(), key=lambda a: a["start"])
 

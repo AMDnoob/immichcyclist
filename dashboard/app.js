@@ -116,6 +116,7 @@ function heading() {
   const h = $("#title h2"), p = $("#title p"), f = $("#facts");
   f.replaceChildren();
   $("#make").hidden = !(ride ? ride.points.length > 1 || ride.line : where && where !== "Virtual rides" && visible().some(r => r.line));
+  $("#share").hidden = !!ride || !where || where === "Virtual rides";
   if (!ride) {
     const v = visible();
     const kind = show === "all" ? "Every ride" : "Rides with photos";
@@ -333,13 +334,20 @@ async function openPrint() {
 }
 $("#make").onclick = openPrint;
 
+/* So is the window for sharing a country. */
+let sharePage = null;
+$("#share").onclick = async () => {
+  try { sharePage ||= await import("/sharing.js?v=1"); } catch { return busy("The sharing window didn't load. Reload the page to try again."); }
+  sharePage.open(where, { api, el, num, far, day, the });
+};
+
 function route() {
-  if (printPage) printPage.close();
+  if (printPage) printPage.close(); if (sharePage) sharePage.close();
   const m = location.hash.match(/^#ride\/(\d+)(?:\/([0-9a-f-]+))?$/);
   if (m) openRide(+m[1], m[2] || null); else home();
 }
 
-function signIn() { if (printPage) printPage.close(); $("#app").hidden = true; $("#login").hidden = false; $("#login input").focus(); ways(); }
+function signIn() { if (printPage) printPage.close(); if (sharePage) sharePage.close(); $("#app").hidden = true; $("#login").hidden = false; $("#login input").focus(); ways(); }
 
 /* Single sign-on, when Immich is set up for it */
 const problems = {

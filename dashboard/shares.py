@@ -1,0 +1,511 @@
+"""Public pages of a country's rides, for other riders to plan with.
+
+Strava's rules don't let an app show data from its API to anyone but you, so everything on a public page
+is read from the files in your own Strava download (state/export). The API is only used to pick the rides.
+
+A public page is a folder of finished files. Visitors get those files and nothing else.
+Starts, finishes and places you often set out from are cut away before anything is written.
+"""
+import gzip, hashlib, hmac, json, math, os, re, secrets, shutil, struct, threading, time
+import csv
+import xml.etree.ElementTree as ET
+from datetime import datetime
+import numpy as np
+
+STATE = os.environ.get("STATE_DIR", "/state")
+HOME = os.environ.get("SHARES_DIR", "/shares")
+EXPORT = os.path.join(STATE, "export")
+OFTEN = 5              # this many starts and finishes in one spot make it a place to hide on every ride
+WIDE = 1000            # meters hidden around those places, at least
+GAP = 400              # meters without a position: treated as a break, not a straight road
+STEP = 9               # meters between the places a ride is compared with the road network, about half the 18 it takes to be the same road
+ID = r"[a-z0-9\-]{1,40}-[\w\-]{12}"
+lock = threading.RLock()
+jobs = {}              # country -> {"done", "total", "error"}
+
+
+class ShareError(Exception):
+    """A problem worth telling the person about."""
+
+
+# ---------- your Strava download ----------
+def read_fit(data):
+    """Positions from a FIT file: [(lat, lon, altitude or None)]"""
+    out, start = [], 0
+    while start + 12 <= len(data) and data[start + 8:start + 12] == b".FIT":
+        i = start + data[start]
+        end = min(len(data), i + struct.unpack_from("<I", data, start + 4)[0])
+        kinds = {}
+        while i < end:
+            head = data[i]
+            i += 1
+            if head & 0x80:
+                local = head >> 5 & 3
+            elif head & 0x40:
+                big = ">" if data[i + 1] else "<"
+                number, fields = struct.unpack_from(big + "HB", data, i + 2)
+                i += 5
+                at, find = 0, {}
+                for _ in range(fields):
+                    field, size, _base = data[i:i + 3]
+                    find[field] = (at, size)
+                    at += size
+                    i += 3
+                if head & 0x20:
+                    extra = data[i]
+                    at += sum(data[i + 2 + 3 * k] for k in range(extra))
+                    i += 1 + 3 * extra
+                kinds[head & 15] = (number, at, big, find)
+                continue
+            else:
+                local = head & 15
+            if local not in kinds:
+                break
+            number, size, big, find = kinds[local]
+            if number == 20 and find.get(0, (0, 0))[1] == 4 and find.get(1, (0, 0))[1] == 4 and i + size <= len(data):
+                lat, lon = struct.unpack_from(big + "i", data, i + find[0][0])[0], struct.unpack_from(big + "i", data, i + find[1][0])[0]
+                if lat != 0x7FFFFFFF and lon != 0x7FFFFFFF:
+                    alt = None
+                    for field, code, none in ((78, "I", 0xFFFFFFFF), (2, "H", 0xFFFF)):
+                        if alt is None and find.get(field, (0, 0))[1] == struct.calcsize(code):
+                            v = struct.unpack_from(big + code, data, i + find[field][0])[0]
+                            alt = None if v == none else v / 5 - 500
+                    out.append((lat * 180 / 2 ** 31, lon * 180 / 2 ** 31, alt))
+            i += size
+        start = end + 2
+    return out
+
+
+def read_xml(data):
+    """Positions from a GPX or TCX file."""
+    out = []
+    for p in ET.fromstring(data.strip()).iter():
+        tag = p.tag.rsplit("}", 1)[-1]
+        if tag not in ("trkpt", "Trackpoint"):
+            continue
+        lat, lon, alt = p.get("lat"), p.get("lon"), None
+        for c in p.iter():
+            name = c.tag.rsplit("}", 1)[-1]
+            if name in ("ele", "AltitudeMeters"):
+                alt = c.text
+            elif name == "LatitudeDegrees":
+                lat = c.text
+            elif name == "LongitudeDegrees":
+                lon = c.text
+        if lat and lon:
+            out.append((float(lat), float(lon), float(alt) if alt else None))
+    return out
+
+
+def read_file(name):
+    """A ride from the download: array of (lat, lon, altitude)."""
+    full = os.path.realpath(os.path.join(EXPORT, name))
+    if not full.startswith(os.path.realpath(EXPORT) + os.sep):
+        return np.zeros((0, 3))
+    with open(full, "rb") as f:
+        data = f.read()
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    points = read_fit(data) if data[8:12] == b".FIT" else read_xml(data)
+    p = np.array([(a, b, np.nan if c is None else c) for a, b, c in points], float).reshape(-1, 3)
+    return p[(np.abs(p[:, 0]) <= 90) & (np.abs(p[:, 1]) <= 180) & ((p[:, 0] != 0) | (p[:, 1] != 0))]
+
+
+listing = {"key": None, "rides": {}}
+
+
+def exported():
+    """Rides in the download: {Strava id: (name, file)}. Columns are found by place, since their names follow the account's language."""
+    path = os.path.join(EXPORT, "activities.csv")
+    try:
+        key = os.stat(path).st_mtime_ns
+    except OSError:
+        return {}
+    with lock:
+        if listing["key"] != key:
+            found = {}
+            with open(path, newline="", encoding="utf-8-sig") as f:
+                for row in csv.reader(f):
+                    file = next((c for c in row if re.fullmatch(r"activities/[\w.\-]+\.(fit|gpx|tcx)(\.gz)?", c, re.I)), None)
+                    if file and row[0].isdigit():
+                        found[int(row[0])] = (row[2], file)
+            listing.update(key=key, rides=found)
+        return listing["rides"]
+
+
+def export_day():
+    try:
+        return datetime.fromtimestamp(os.stat(os.path.join(EXPORT, "activities.csv")).st_mtime).strftime("%Y-%m-%d")
+    except OSError:
+        return None
+
+
+# ---------- geometry ----------
+def flat(p, lat):
+    """Degrees to meters, near a latitude."""
+    p = np.asarray(p, float)
+    return np.stack([p[:, 1] * 111320 * math.cos(math.radians(lat)), p[:, 0] * 110574], 1)
+
+
+def away(p, center):
+    """Meters from each point to a place."""
+    k = 111320 * math.cos(math.radians(center[0]))
+    return np.hypot((p[:, 1] - center[1]) * k, (p[:, 0] - center[0]) * 110574)
+
+
+def nudge(secret, what, center, most):
+    """Moves a hidden circle off its middle, always the same way, so the circle doesn't point at the place it hides."""
+    h = hmac.new(secret, what.encode(), hashlib.sha256).digest()
+    turn, far = int.from_bytes(h[:4], "big") / 2 ** 32 * 2 * math.pi, math.sqrt(int.from_bytes(h[4:8], "big") / 2 ** 32) * most
+    return center[0] + far * math.sin(turn) / 110574, center[1] + far * math.cos(turn) / (111320 * math.cos(math.radians(center[0])))
+
+
+def often(ends):
+    """Places where many rides start or finish."""
+    if len(ends) < OFTEN:
+        return []
+    left, out = np.asarray(ends, float), []
+    while len(left) >= OFTEN:
+        cells = np.round(left / (.003, .003)).astype(int)
+        _, which, n = np.unique(cells, axis=0, return_inverse=True, return_counts=True)
+        best = None
+        for k in np.argsort(-n)[:40]:
+            middle = left[which.ravel() == k].mean(0)
+            near = away(left, middle) < 400
+            if best is None or near.sum() > best[0]:
+                best = near.sum(), left[near].mean(0) if near.any() else middle
+        if best[0] < OFTEN:
+            break
+        out.append(tuple(best[1]))
+        left = left[away(left, best[1]) >= 500]
+    return out
+
+
+def cut(p, circles):
+    """What's left of a ride outside the hidden circles: [array of (lat, lon, alt)]"""
+    if len(p) < 2:
+        return []
+    gone = np.zeros(len(p), bool)
+    for center, radius in circles:
+        gone |= away(p, center) < radius
+    xy = flat(p, p[0, 0])
+    jump = np.r_[True, np.hypot(*np.diff(xy, axis=0).T) > GAP]
+    out, begin = [], None
+    for i in range(len(p) + 1):
+        stop = i == len(p) or gone[i] or jump[i]
+        if stop and begin is not None:
+            piece = p[begin:i]
+            if len(piece) > 1 and length(piece)[-1] >= 500:
+                out.append(piece)
+            begin = None
+        if i < len(p) and not gone[i] and begin is None:
+            begin = i
+    return out
+
+
+def length(p):
+    return np.r_[0, np.cumsum(np.hypot(*np.diff(flat(p, p[0, 0]), axis=0).T))]
+
+
+def thin(p, off):
+    """Fewer points, never more than `off` meters from the original line."""
+    xy, keep, todo = flat(p, p[0, 0]), np.zeros(len(p), bool), [(0, len(p) - 1)]
+    keep[[0, -1]] = True
+    while todo:
+        a, b = todo.pop()
+        if b - a < 2:
+            continue
+        way, q = xy[b] - xy[a], xy[a + 1:b] - xy[a]
+        t = np.clip(q @ way / max(way @ way, 1e-9), 0, 1)
+        d = np.hypot(*(q - t[:, None] * way).T)
+        k = int(d.argmax())
+        if d[k] > off:
+            keep[a + 1 + k] = True
+            todo += [(a, a + 1 + k), (a + 1 + k, b)]
+    return p[keep]
+
+
+def level(p):
+    """Smooths altitude over the surrounding 60 meters or so."""
+    if np.isnan(p[:, 2]).all():
+        return p
+    d, a = length(p), p[:, 2]
+    a = np.interp(d, d[~np.isnan(a)], a[~np.isnan(a)])
+    total = np.r_[0, np.cumsum(a)]
+    lo, hi = np.searchsorted(d, d - 30), np.searchsorted(d, d + 30, "right")
+    p = p.copy()
+    p[:, 2] = (total[hi] - total[lo]) / (hi - lo)
+    return p
+
+
+def climbed(p):
+    """Meters climbed, ignoring wiggles under 3 meters."""
+    if np.isnan(p[:, 2]).any():
+        return 0
+    up, low, high = 0.0, p[0, 2], p[0, 2]
+    for a in p[:, 2]:
+        if a > high:
+            high = a
+        elif a < high - 3:
+            up += high - low
+            low = high = a
+        if a < low:
+            low = high = a
+    return up + high - low
+
+
+def encode(p):
+    """Google's encoded polyline format, five decimals (about a meter)."""
+    out, was = [], (0, 0)
+    for q in np.round(np.asarray(p)[:, :2] * 1e5).astype(int).tolist():
+        for v in (q[0] - was[0], q[1] - was[1]):
+            v = ~(v << 1) if v < 0 else v << 1
+            while v >= 32:
+                out.append(chr((32 | v & 31) + 63))
+                v >>= 5
+            out.append(chr(v + 63))
+        was = q
+    return "".join(out)
+
+
+def alts(p):
+    return None if np.isnan(p[:, 2]).any() else np.round(p[:, 2]).astype(int).tolist()
+
+
+# ---------- road network: every road ridden, joined where rides cross ----------
+def roads(pieces):
+    if not pieces:
+        return {"nodes": 0, "edges": []}
+    lat0 = float(np.mean([p[0, 0] for p in pieces]))
+    where, cells, links = [], {}, {}                                           # where: [x, y, alt, times seen]
+    for p in pieces:
+        xy, d = flat(p, lat0), length(p)
+        at = np.arange(0, d[-1], STEP)
+        xs, ys = np.interp(at, d, xy[:, 0]), np.interp(at, d, xy[:, 1])
+        zs = np.interp(at, d, p[:, 2]) if not np.isnan(p[:, 2]).any() else np.zeros(len(at))
+        was = None
+        for x, y, z in zip(xs.tolist(), ys.tolist(), zs.tolist()):
+            cx, cy, near, best = int(x // 20), int(y // 20), None, 18.0 ** 2
+            for ix in (cx, cx - 1, cx + 1):
+                for iy in (cy, cy - 1, cy + 1):
+                    for n in cells.get((ix, iy), ()):
+                        q = where[n]
+                        e = (q[4] - x) ** 2 + (q[5] - y) ** 2
+                        if e < best:
+                            near, best = n, e
+            if near is None:
+                near = len(where)
+                where.append([x, y, z, 1, x, y])
+                cells.setdefault((cx, cy), []).append(near)
+            else:
+                q = where[near]
+                if q[3] < 12:                                                  # settle on the middle of the road
+                    k = q[3]
+                    q[0], q[1], q[2], q[3] = (q[0] * k + x) / (k + 1), (q[1] * k + y) / (k + 1), (q[2] * k + z) / (k + 1), k + 1
+            if was is not None and was != near:
+                pair = (was, near) if was < near else (near, was)
+                links.setdefault(pair, [0, 0])[0 if was < near else 1] += 1
+            was = near
+    next_to = {}
+    for a, b in links:
+        next_to.setdefault(a, set()).add(b)
+        next_to.setdefault(b, set()).add(a)
+    far = lambda a, b: math.hypot(where[a][0] - where[b][0], where[a][1] - where[b][1])
+    for a, b in list(links):                                                   # GPS wobble makes shortcuts that skip a point: fold them into the road
+        for m in next_to[a] & next_to[b]:
+            if far(a, m) + far(m, b) < 1.25 * far(a, b):
+                n = links.pop((a, b))
+                for p, q in ((a, m), (m, b)):
+                    k = links[(min(p, q), max(p, q))]
+                    k[0 if p < q else 1] += n[0]; k[1 if p < q else 0] += n[1]
+                next_to[a].discard(b); next_to[b].discard(a)
+                break
+    spur = [n for n, o in next_to.items() if len(o) == 1]                      # and stubs of a few meters beside a junction
+    for n in spur:
+        o = next(iter(next_to[n]), None)
+        if o is not None and len(next_to[o]) > 2 and far(n, o) < 30:
+            links.pop((min(n, o), max(n, o)), None)
+            next_to[o].discard(n); del next_to[n]
+    next_to = {n: sorted(o) for n, o in next_to.items() if o}
+    ends = {n for n, o in next_to.items() if len(o) != 2}
+    used, chains = set(), []
+    def follow(a, b):
+        chain = [a, b]
+        used.add((min(a, b), max(a, b)))
+        while chain[-1] not in ends and chain[-1] != a:
+            o = next_to[chain[-1]]
+            n = o[0] if o[0] != chain[-2] else o[1]
+            used.add((min(chain[-1], n), max(chain[-1], n)))
+            chain.append(n)
+        chains.append(chain)
+    for start in (sorted(ends), sorted(next_to)):                              # then rings with no junction on them
+        for a in start:
+            for b in next_to[a]:
+                if (min(a, b), max(a, b)) not in used:
+                    if a not in ends:
+                        ends.add(a)
+                    follow(a, b)
+    number, edges, k = {}, [], 111320 * math.cos(math.radians(lat0))
+    for c in chains:
+        one = sum(1 for a, b in zip(c, c[1:]) if links[(min(a, b), max(a, b))][0 if a < b else 1])
+        two = sum(1 for a, b in zip(c, c[1:]) if links[(min(a, b), max(a, b))][1 if a < b else 0])
+        q = np.array([(where[n][1] / 110574, where[n][0] / k, where[n][2]) for n in c])
+        q = thin(q, 3)
+        edges.append([number.setdefault(c[0], len(number)), number.setdefault(c[-1], len(number)), encode(q), alts(q), int(one >= .6 * (len(c) - 1)), int(two >= .6 * (len(c) - 1))])
+    return {"nodes": len(number), "edges": edges}
+
+
+# ---------- making and publishing ----------
+def index():
+    try:
+        with open(os.path.join(HOME, "shares.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def keep(all_):
+    os.makedirs(HOME, exist_ok=True)
+    tmp = os.path.join(HOME, "shares.json.new")
+    with open(tmp, "w") as f:
+        json.dump(all_, f)
+    os.replace(tmp, os.path.join(HOME, "shares.json"))
+
+
+def secret():
+    path = os.path.join(HOME, "secret")
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        os.makedirs(HOME, exist_ok=True)
+        s = secrets.token_bytes(32)
+        with open(path, "wb") as f:
+            f.write(s)
+        os.chmod(path, 0o600)
+        return s
+
+
+def write(folder, name, data):
+    with open(os.path.join(folder, name + ".gz"), "wb") as f:
+        f.write(gzip.compress(json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode(), 6))
+
+
+def find(country):
+    return next(((i, s) for i, s in index().items() if s["country"] == country), (None, None))
+
+
+def build(country, ids, title, names, trim, ends, job):
+    """Writes a draft. ends: {ride: its start and finish} for all your rides, for finding the places to hide."""
+    files, key = exported(), secret()
+    rides, loaded = [], []
+    for id in ids:
+        job["done"] += 1
+        if id not in files:
+            continue
+        try:
+            points = read_file(files[id][1])
+        except (OSError, ValueError, ET.ParseError, struct.error, IndexError, EOFError):
+            continue
+        if len(points) > 20:
+            loaded.append((id, points))
+            ends[id] = [tuple(points[0, :2]), tuple(points[-1, :2])]
+    if not loaded:
+        raise ShareError("None of those rides are in your Strava download. Ask Strava for a new one, then run the share step again.")
+    hidden = [(nudge(key, f"{round(c[0], 2)} {round(c[1], 2)}", c, WIDE * .4), WIDE * 1.4) for c in often([e for pair in ends.values() for e in pair])]
+    everything, total, up = [], 0, 0
+    with lock:
+        id_, share = find(country)
+        if not id_:
+            slug = re.sub(r"[^a-z0-9]+", "-", country.lower()).strip("-")[:40] or "rides"
+            id_, share = f"{slug}-{secrets.token_urlsafe(9)}", {"country": country, "public": False}
+    folder = os.path.join(HOME, id_)
+    draft = os.path.join(folder, "draft.new")
+    shutil.rmtree(draft, ignore_errors=True)
+    os.makedirs(os.path.join(draft, "r"))
+    touched = 0
+    for id, points in loaded:
+        own = [(nudge(key, f"{id} {e}", points[e][:2], trim * .4), trim * 1.4) for e in (0, -1)] if trim else []
+        whole = length(points)[-1]
+        pieces = [level(p) for p in cut(points, own + hidden)]
+        dist = sum(length(p)[-1] for p in pieces)
+        touched += dist < whole - 100
+        if dist < 1000:
+            continue
+        climb = sum(climbed(p) for p in pieces)
+        n = len(rides)
+        name = files[id][0].strip()[:120] if names else ""
+        fine = [thin(p, 4) for p in pieces]
+        write(draft, f"r/{n}.json", {"pieces": [{"line": encode(p), "alt": alts(p)} for p in fine]})
+        rides.append({"name": name or f"Ride {n + 1}", "dist": round(dist), "climb": round(climb), "lines": [encode(thin(p, 20)) for p in pieces]})
+        everything += pieces
+        total += dist; up += climb
+    if not rides:
+        raise ShareError("Nothing is left of those rides after hiding their starts and finishes. Hide a smaller distance or pick longer rides.")
+    job["roads"] = True
+    write(draft, "roads.json", roads(everything))
+    write(draft, "index.json", {"title": title, "country": country, "rides": rides, "dist": round(total), "climb": round(up), "gaps": bool(touched)})
+    with lock:
+        all_ = index()
+        share = all_.get(id_, share)
+        share.update(draft={"title": title, "names": names, "trim": trim, "ids": ids, "rides": len(rides), "hidden": len(hidden), "at": time.time()})
+        shutil.rmtree(os.path.join(folder, "draft"), ignore_errors=True)
+        os.replace(draft, os.path.join(folder, "draft"))
+        all_[id_] = share
+        keep(all_)
+
+
+def start(country, *what):
+    with lock:
+        if any(not j.get("over") for j in jobs.values()):
+            raise ShareError("Another page is being made. Try again when it's done.")
+        job = jobs[country] = {"done": 0, "total": len(what[0])}
+
+    def work():
+        try:
+            build(country, *what, job)
+        except ShareError as e:
+            job["error"] = str(e)
+        except Exception as e:
+            print("share:", type(e).__name__, e, flush=True)
+            job["error"] = "Making the page didn't work. Ask Claude to check the dashboard's log."
+        job["over"] = True
+    threading.Thread(target=work, daemon=True).start()
+
+
+def publish(country):
+    with lock:
+        id, share = find(country)
+        folder = os.path.join(HOME, id or "none")
+        if not id or not os.path.isdir(os.path.join(folder, "draft")):
+            raise ShareError("Make a preview first.")
+        shutil.rmtree(os.path.join(folder, "live"), ignore_errors=True)
+        os.replace(os.path.join(folder, "draft"), os.path.join(folder, "live"))
+        all_ = index()
+        all_[id].update(public=True, live=all_[id].pop("draft"))
+        keep(all_)
+
+
+def stop(country):
+    """Takes the page down for good. Sharing again makes a new address."""
+    with lock:
+        id, _ = find(country)
+        if id:
+            all_ = index()
+            del all_[id]
+            keep(all_)
+            shutil.rmtree(os.path.join(HOME, id), ignore_errors=True)
+
+
+def page(id, name, draft):
+    """A finished file of a page, compressed, or None."""
+    if not re.fullmatch(ID, id) or not re.fullmatch(r"(index|roads|r/\d{1,5})\.json", name):
+        return None
+    share = index().get(id)
+    if not share or not (draft or share.get("public")):
+        return None
+    try:
+        with open(os.path.join(HOME, id, "draft" if draft else "live", name + ".gz"), "rb") as f:
+            return f.read()
+    except OSError:
+        return None

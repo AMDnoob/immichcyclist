@@ -23,6 +23,7 @@ services:
     volumes:
       - ./state:/state:ro
       - terrain:/cache
+      - ./shares:/shares
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

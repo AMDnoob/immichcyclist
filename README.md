@@ -5,6 +5,7 @@ A dashboard that pulls your rides from Strava and shows them on a map with the m
 - **Stage profiles.** Each ride gets an elevation profile with your photos pinned where you took them. Move along it to follow the ride, or play the photos in order.
 - **All your rides on one map**, with search and grouping by year or country.
 - **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Downloads are 3MF files with four colors, or one-color STL files.
+- **Public country pages.** Share a country's rides with a link. Other riders can download routes as GPX, take just a part, or plan a new route on the roads you've ridden.
 - **Locations for camera photos.** Photos without GPS get one from your position on the ride at that moment. Photos that already have a location are never changed.
 
 ## Set it up
@@ -52,9 +53,28 @@ Open a ride, or pick a country, and choose **Make a 3D print**. The 3MF file kee
 
 Making a print of an area downloads its terrain from a public AWS data set, so that service sees roughly which area you asked for.
 
+## Share a country
+
+Strava's API rules only let an app show your data to you. So public pages are made from the files in your own Strava download, never from the API.
+
+1. On the Strava website, open **Settings**, then **My Account**. Under "Download your account", choose **Get Started**, then **Request download**. That page can also delete your account, so take care.
+2. When the ZIP arrives, put its `activities.csv` and `activities` folder in `state/export`.
+3. In the dashboard, pick a country and choose **Share this country**. Choose the rides, open the preview, then publish.
+
+Nothing is public until you publish. What a page leaves out:
+
+- The area around each ride's start and finish, at least 500 meters unless you change it.
+- At least 1 kilometer around any place where your rides start or finish five times or more, on every ride. The hidden circles are off-center, so they don't point at your door.
+- Dates, times, speeds, heart rate, photos and Strava links.
+- Rides that aren't public on Strava, unless you tick them yourself.
+
+Check the preview anyway. A place you started from fewer than five times is only hidden on the rides that started or finished there. **Stop sharing** removes the page and its link, but can't recall files people already downloaded.
+
+The route planner joins rides wherever they come within about 18 meters, so it can mistake a bridge for a junction. It only knows roads you've ridden, not closures or one-way rules.
+
 ## Privacy
 
-Your routes can show where you live. Only the Immich user whose API key is in `users.json` can sign in. If you put the dashboard on the internet, use https and a strong Immich password. Never commit `users.json` or `state/`.
+Your routes can show where you live. Only the Immich user whose API key is in `users.json` can sign in. If you put the dashboard on the internet, use https and a strong Immich password. Never commit `users.json`, `state/` or `shares/`.
 
 ## Credits
 

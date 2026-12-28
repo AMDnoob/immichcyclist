@@ -3,13 +3,13 @@
 Sign-in uses your Immich account. Photos come straight from Immich with your own sign-in,
 and only the Immich user whose rides these are can open the dashboard.
 """
-import base64, bisect, gzip, hashlib, hmac, json, math, os, re, secrets, threading, time
+import base64, bisect, gzip, hashlib, hmac, html, json, math, os, re, secrets, threading, time
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 import requests
-import prints
+import prints, shares
 
 IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").rstrip("/") + "/api"
 STATE = os.environ.get("STATE_DIR", "/state")
@@ -403,6 +403,41 @@ def make_print(token, want):
     return prints.bundle([(f"{name}, plate {k + 1} of {len(plates)}.3mf", prints.as_3mf([p], name, bed)) for k, p in enumerate(plates)]), "application/zip", name + " plates.zip"
 
 
+def share_status(country):
+    """Everything the sharing window needs to know about a country."""
+    files, listed = shares.exported(), []
+    for r in reversed(rides_sorted()):
+        if places.get(r["id"]) == country and "Ride" in r.get("type", "") and not r["type"].startswith("Virtual"):
+            listed.append({"id": r["id"], "name": r["name"], "local": r.get("local"), "dist": r.get("dist", 0), "who": r.get("who"), "file": r["id"] in files})
+    id, share = shares.find(country)
+    job = shares.jobs.get(country)
+    return {"export": shares.export_day() if files else None, "rides": listed, "id": id, "public": bool(share and share.get("public")),
+            "live": share and share.get("live"), "draft": share and share.get("draft"), "job": job}
+
+
+def share_do(want):
+    country, do = str(want["country"]), want.get("do")
+    if do == "build":
+        mine = {r["id"] for r in share_status(country)["rides"] if r["file"]}
+        ids = [int(i) for i in want["ids"] if int(i) in mine]
+        if not ids:
+            raise shares.ShareError("Pick at least one ride.")
+        ends = {}
+        for r in rides_sorted():
+            p = decode(r.get("line") or "", 100000) if not r.get("type", "").startswith("Virtual") else []
+            if p:
+                ends[r["id"]] = [p[0], p[-1]]
+        trim = min(5000, max(0, int(want.get("trim", 500))))
+        shares.start(country, ids, prints.clean(want.get("title", ""), 90) or country, bool(want.get("names")), trim, ends)
+    elif do == "publish":
+        shares.publish(country)
+    elif do == "stop":
+        shares.stop(country)
+    else:
+        raise ValueError
+    return share_status(country)
+
+
 def signin():
     """Which ways to sign in Immich offers."""
     with lock:
@@ -424,16 +459,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def send(self, body, code=200, kind="application/json", extra=()):
+    def send(self, body, code=200, kind="application/json", extra=(), packed=False):
         if not isinstance(body, bytes):
             body = json.dumps(body, separators=(",", ":")).encode()
-        zipped = len(body) > 1500 and kind.split(";")[0] in ("application/json", "text/html", "text/css", "text/javascript") and "gzip" in self.headers.get("Accept-Encoding", "")
+        zipped = not packed and len(body) > 1500 and kind.split(";")[0] in ("application/json", "text/html", "text/css", "text/javascript") and "gzip" in self.headers.get("Accept-Encoding", "")
         if zipped:
             body = gzip.compress(body, 5)
         self.send_response(code)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
-        if zipped:
+        if zipped or packed:
             self.send_header("Content-Encoding", "gzip")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -510,7 +545,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(size) if 0 <= size < 5000 else b""
+        if not 0 <= size < 200000:
+            self.close_connection = True
+            return self.send({"error": "That's too big."}, 413)
+        body = self.rfile.read(size)
         if self.path == "/api/logout":
             token = self.token()
             if token:
@@ -523,6 +561,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({}, extra=[("Set-Cookie", "immichcyclist=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
         if self.path == "/api/print":
             return self.make(body)
+        if self.path == "/api/share":
+            return self.share(body)
         if self.path == "/api/oauth/start":
             return self.oauth_start()
         if self.path != "/api/login" or "application/json" not in self.headers.get("Content-Type", ""):
@@ -550,6 +590,37 @@ class Handler(BaseHTTPRequestHandler):
         if not allowed(token):
             return self.send({"error": "This account isn't the one these rides belong to."}, 403)
         self.send({}, extra=[self.session(token)])
+
+    def share(self, body):
+        try:
+            if "application/json" not in self.headers.get("Content-Type", ""):
+                return self.send({"error": "not found"}, 404)
+            if not allowed(self.token()):
+                return self.send({"error": "sign in"}, 401)
+            self.send(share_do(json.loads(body)))
+        except shares.ShareError as e:
+            self.send({"error": str(e)}, 422)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.send({"error": "That didn't work. Close this and try again."}, 400)
+        except requests.RequestException:
+            self.send({"error": "Immich isn't answering. Check that it's running."}, 502)
+
+    def shared(self, id, name):
+        """A public page. Visitors aren't signed in, so this only ever hands out finished files. Drafts are for the owner."""
+        draft = urlsplit(self.path).query == "draft"
+        if draft and not allowed(self.token()):
+            draft = False
+        data = shares.page(id, name or "index.json", draft)
+        if name:
+            if not data:
+                return self.send({"error": "not found"}, 404)
+            packed = "gzip" in self.headers.get("Accept-Encoding", "")
+            return self.send(data if packed else gzip.decompress(data), kind="application/json", packed=packed, extra=[("Cache-Control", "private, no-cache"), ("Vary", "Accept-Encoding")])
+        with open(os.path.join(WEB, "share.html"), encoding="utf-8") as f:
+            text = f.read()
+        if data:
+            text = text.replace("<title>Shared rides</title>", f"<title>{html.escape(json.loads(gzip.decompress(data))['title'])}</title>")
+        self.send(text.encode(), 200 if data else 404, "text/html; charset=utf-8", [("Cache-Control", "no-cache"), ("Referrer-Policy", "strict-origin-when-cross-origin")])
 
     def make(self, body):
         token = self.token()
@@ -584,6 +655,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.oauth_finish()
             if path == "/api/signin":
                 return self.send(signin(), extra=[("Cache-Control", "no-store")])
+            m = re.fullmatch(rf"/share/({shares.ID})(?:/([\w/]+\.json))?", path)
+            if m:
+                return self.shared(m[1], m[2])
             if not path.startswith("/api/"):
                 return self.static("index.html" if path == "/" else path.lstrip("/"))
             token = self.token()
@@ -594,6 +668,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({"immich": PUBLIC_IMMICH, "bed": printer[2] if printer else BED, "project": bool(printer)})
             if path == "/api/rides":
                 return self.send(ride_list(token))
+            if path == "/api/share":
+                return self.send(share_status(parse_qs(urlsplit(self.path).query).get("country", [""])[0]))
             m = re.fullmatch(r"/api/rides/(\d+)", path)
             if m:
                 d = ride_detail(token, int(m[1]))
@@ -614,7 +690,7 @@ class Handler(BaseHTTPRequestHandler):
         with open(full, "rb") as f:
             body = f.read()
         ext = os.path.splitext(full)[1]
-        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js") else "max-age=604800")])
+        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js", "share.html", "share.js", "sharing.js") else "max-age=604800")])
 
     def media(self, token, id, size):
         h = dict(auth(token), **{"Accept-Encoding": "identity"})

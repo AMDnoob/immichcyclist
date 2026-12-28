@@ -13,7 +13,7 @@ RUN mkdir -p /web/three /tmp/a /tmp/b /tmp/c /tmp/d \
  && mv /tmp/c/package/countries-50m.json /web/countries.json && mv /tmp/c/package/countries-10m.json /web/countries-10m.json \
  && mv /tmp/d/package/build/three.module.js /tmp/d/package/build/three.core.js /web/three/ \
  && rm -rf /tmp/a /tmp/b /tmp/c /tmp/d /tmp/*.tgz
-COPY index.html app.js print.js /web/
-COPY server.py prints.py /app/
+COPY index.html app.js print.js sharing.js share.html share.js /web/
+COPY server.py prints.py shares.py /app/
 EXPOSE 3033
 CMD ["python", "-u", "/app/server.py"]
