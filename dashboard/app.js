@@ -134,7 +134,7 @@ function heading() {
     if (mate) h.textContent += " with " + mate;
     $("#with").hidden = true;
     p.textContent = "Pick a ride from the list or the map.";
-    fact("Rides", num(v.length)); fact("Distance", metric ? num(v.reduce((a, r) => a + r.dist, 0) / 1000) + " km" : num(v.reduce((a, r) => a + r.dist, 0) / 1609.344) + " mi"); fact("Photos", num(v.reduce((a, r) => a + r.photos, 0)));
+    fact("Rides", num(v.length)); fact("Distance", metric ? num(v.reduce((a, r) => a + r.dist, 0) / 1000) + " km" : num(v.reduce((a, r) => a + r.dist, 0) / 1609.344) + " mi"); fact("Climbed", high(v.reduce((a, r) => a + r.climb, 0))); fact("Moving", num(v.reduce((a, r) => a + r.moving, 0) / 3600) + " h"); fact("Photos", num(v.reduce((a, r) => a + r.photos, 0)));
     return;
   }
   h.textContent = ride.name; drawWith();
@@ -201,17 +201,18 @@ async function openRide(id, photo) {
     $("#app").classList.add("open");
     heading(); drawList(); busy();
     $("#profile").hidden = false;
-    everyRide.remove(); oneRide.clearLayers(); here.remove(); oneRide.addTo(map);
+    everyRide.remove(); oneRide.clearLayers(); tinted.clearLayers(); dots.clearLayers(); casing = plain = null; here.remove(); oneRide.addTo(map);
     map.invalidateSize({ animate: false });
     const pts = ride.points.length ? ride.points.map(p => [p[2], p[3]]) : line(ride.line);
-    if (pts.length > 1) { L.polyline(pts, { color: "#fff", weight: 8, interactive: false }).addTo(oneRide); L.polyline(pts, { color: "#d6006c", weight: 4, interactive: false }).addTo(oneRide); }
+    if (pts.length > 1) { casing = L.polyline(pts, { color: "#fff", weight: 8, interactive: false }).addTo(oneRide); plain = L.polyline(pts, { color: "#d6006c", weight: 4, interactive: false }).addTo(oneRide); }
     ride.photos.forEach((p, i) => {
       const w = whereIs(p); if (!w) return;
       L.circleMarker(w, { radius: 5, weight: 2, color: "#14304a", fillColor: "#fff", fillOpacity: 1 }).on("click", () => go(i))
-        .bindTooltip(() => el("img", { src: thumb(p), alt: "", width: 150, height: 112 }), { className: "shot", direction: "top", offset: [0, -6] }).addTo(oneRide);
+        .bindTooltip(() => el("img", { src: thumb(p), alt: "", width: 150, height: 112 }), { className: "shot", direction: "top", offset: [0, -6] }).addTo(dots);
     });
-    fit(oneRide);
     drawProfile();
+    map.invalidateSize({ animate: false });
+    fit(oneRide);
   }
   if (photo != null) { const i = ride.photos.findIndex(p => p.id === photo); if (i >= 0) return view(i); }
   closePhoto();
@@ -225,14 +226,17 @@ function drawProfile() {
   const box = $("#plot"), s = $("#plot svg"), pins = $("#pins");
   s.replaceChildren(); pins.replaceChildren(); plot = null;
   const has = ride.photos.length > 0, P = ride.points;
+  drawStats();
+  const tight = innerWidth <= 800 && !$("#trace").hidden;                        // no room for the photos too on a phone
+  $("#profile").classList.toggle("stat", !$("#trace").hidden);
   $("#play").hidden = !has; $("#steep").hidden = P.length < 2 || P[0][1] == null;
-  const small = box.clientHeight < 200, W = box.clientWidth, H = box.clientHeight, size = has ? (small ? 46 : 58) : 0, foot = 20;
+  const small = box.clientHeight < 200, W = box.clientWidth, H = box.clientHeight, size = has && !tight ? (small ? 46 : 58) : 0, foot = 20;
   if (P.length < 2) {
     readout("The full route is still on its way from Strava. It'll be here in a day or two.");
     if (has) { const n = Math.max(1, Math.floor(W / (size + 8))), step = Math.max(1, Math.ceil(ride.photos.length / n)); for (let i = 0, k = 0; i < ride.photos.length; i += step, k++) pin(i, k * (size + 8), size, Math.min(step, ride.photos.length - i)); }
     return;
   }
-  const flat = P[0][1] == null, top = size + (has ? 26 : 12), end = P[P.length - 1][0] || 1;
+  const flat = P[0][1] == null, top = size + (size ? 26 : 12), end = P[P.length - 1][0] || 1;
   let lo = Infinity, hi = -Infinity;
   for (const p of P) { if (p[1] < lo) lo = p[1]; if (p[1] > hi) hi = p[1]; }
   if (flat) { lo = 0; hi = 1; }
@@ -256,7 +260,7 @@ function drawProfile() {
     const t = svg("text", { x, y: H - 4, class: "axis", "text-anchor": k ? "middle" : "start" }); t.textContent = k ? num(k) : (metric ? "0 km" : "0 mi"); s.append(t);
   }
   const placed = ride.photos.map((p, i) => ({ i, d: p.d == null ? 0 : p.d }));
-  if (has) {
+  if (size) {
     const cells = Math.max(1, Math.floor(W / (size + 8))), wide = W / cells, group = {};
     for (const p of placed) (group[Math.min(cells - 1, Math.floor(X(p.d) / wide))] ||= []).push(p);
     for (const c in group) {
@@ -268,8 +272,93 @@ function drawProfile() {
   plot.cursor = svg("g", { visibility: "hidden" });
   plot.cursor.append(svg("line", { y1: size + 4, y2: base, stroke: "var(--ink)", "stroke-width": 1.5 }), svg("circle", { r: 6, fill: "var(--route)", stroke: "#fff", "stroke-width": 2.5 }));
   s.append(plot.cursor);
+  drawTrace();
   readout();
   if (at >= 0) mark(at);
+}
+
+/* ---------- speed, power, heart rate and the rest ---------- */
+const kinds = {
+  speed: { name: "Speed", say: v => num(v * (metric ? 3.6 : 2.23694), 1) + (metric ? " km/h" : " mph"), scale: () => metric ? 3.6 : 2.23694 },
+  power: { name: "Power", say: v => num(Math.round(v)) + " W" },
+  heart: { name: "Heart rate", say: v => num(Math.round(v)) + " bpm", loose: true },
+  cadence: { name: "Cadence", say: v => num(Math.round(v)) + " rpm" },
+  temp: { name: "Temperature", say: v => num(Math.round(metric ? v : v * 1.8 + 32)) + (metric ? " °C" : " °F"), loose: true, from: v => metric ? v : v * 1.8 + 32 } };
+const tinted = L.featureGroup();           // the route in the colors of the chosen stat
+const dots = L.featureGroup();             // where photos were taken
+function showDots() { if (!ride) return; !trace || map.getZoom() >= 13 ? dots.addTo(oneRide) : dots.remove(); }
+map.on("zoomend", showDots);
+let stat = null, casing = null, plain = null, trace = null;
+try { stat = localStorage.getItem("stat"); } catch {}
+
+function drawStats() {
+  const box = $("#stats"), S = ride.stats || { sums: {}, series: {} }, some = Object.keys(kinds).filter(k => S.sums[k]);
+  box.hidden = !some.length;
+  if (stat == null) stat = innerWidth > 800 && innerHeight > 860 ? "power" : "";      // small screens start with it closed
+  const now = !stat || S.sums[stat] ? stat : some.find(k => k === "heart") || some[0];
+  box.dataset.now = now || "";
+  $("#stats .tabs").replaceChildren(...some.map(k => {
+    const b = el("button", { type: "button", textContent: kinds[k].name, onclick: () => { stat = now === k ? "" : k; try { localStorage.setItem("stat", stat); } catch {} drawProfile(); map.invalidateSize({ animate: false }); } });
+    b.setAttribute("aria-pressed", String(k === now)); return b;
+  }));
+  const sums = $("#sums"), s = now && S.sums[now], add = (k, v, title) => { const d = el("div", {}, el("dt", { textContent: k }), el("dd", { textContent: v })); if (title) d.title = title; sums.append(d); };
+  sums.replaceChildren(); sums.hidden = !s; $("#trace").hidden = !s || !(S.series[now] || []).length || ride.points.length < 2;
+  if (!s) return;
+  const say = kinds[now].say;
+  add(now === "power" && !s.meter ? "Average, estimated by Strava" : "Average", say(s.avg));
+  if (s.np && s.meter) add("Weighted average", say(s.np), "Counts hard efforts more, so it shows how tough an uneven ride was");
+  if (s.min != null) add("Lowest", say(s.min));
+  if (s.max != null) add("Highest", say(s.max));
+  if (s.kj) add("Work", num(s.kj) + " kJ");
+  if ((s.best || []).length) add("Best", s.best.map(([t, w]) => ({ 5: "5 sec ", 60: "1 min ", 300: "5 min ", 1200: "20 min ", 3600: "1 hour " })[t] + num(w)).join(", ") + " W", "The highest average power you held for that long");
+  if (S.waiting && now !== "speed" || S.waiting && !some.some(k => k !== "speed")) sums.append(el("div", { className: "quiet", textContent: "The chart is still on its way from Strava." }));
+}
+
+function drawTrace() {
+  const now = $("#stats").dataset.now, box = $("#trace"), g = $("#trace svg"), V = now && ride.stats && ride.stats.series[now], P = ride.points;
+  g.replaceChildren(); trace = null; tinted.clearLayers();
+  if (plain) V && V.length ? plain.remove() : plain.addTo(oneRide);
+  if (!V || !V.length || !plot) { if (casing) { plain.bringToBack(); casing.bringToBack(); } return showDots(); }
+  const k = kinds[now], from = k.from || (v => v * (k.scale ? k.scale() : 1)), W = box.clientWidth, H = box.clientHeight, n = Math.min(260, Math.floor(W / 4)), end = plot.end;
+  const sum = new Array(n).fill(0), of = new Array(n).fill(0), bin = d => Math.min(n - 1, Math.floor(d / end * n));
+  P.forEach((p, i) => { sum[bin(p[0])] += from(V[i]); of[bin(p[0])]++; });
+  const v = sum.map((x, i) => of[i] ? x / of[i] : null);
+  for (let i = 0; i < n; i++) if (v[i] == null) v[i] = i ? v[i - 1] : v.find(x => x != null);
+  const order = [...v].sort((a, b) => a - b), top = order[n - 1], busy_ = order.filter(x => x > order[0] || k.loose), q = f => busy_[Math.floor(f * (busy_.length - 1))] ?? top, cuts = [q(.25), q(.5), q(.75)];
+  const zero = k.loose ? Math.floor(order[0] / 10) * 10 : 0, step = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000].find(s => (top - zero) / s <= 3) || 2000, roof = Math.max(top, zero + step);
+  const Y = x => H - 4 - (x - zero) / (roof - zero || 1) * (H - 14), tone = x => cuts.filter(c => x > c).length;
+  // The four colors are the easiest to the hardest quarter of the ride
+  for (let i = 0; i < n;) {                // one shape for each stretch in the same color
+    let j = i; const c = tone(v[i]);
+    while (j + 1 < n && tone(v[j + 1]) === c) j++;
+    let d = `M${(i / n * W).toFixed(1)} ${H - 4}`;
+    for (let b = i; b <= j; b++) d += `V${Y(v[b]).toFixed(1)}H${((b + 1) / n * W).toFixed(1)}`;
+    g.append(svg("path", { d: d + `V${H - 4}Z`, fill: `var(--s${c})` }));
+    i = j + 1;
+  }
+  for (let t = zero + (k.loose ? 0 : step); t <= roof; t += step) {
+    g.append(svg("line", { x1: 0, x2: W, y1: Y(t), y2: Y(t), stroke: "var(--line)", "stroke-width": 1 }));
+    const l = svg("text", { x: 2, y: Math.max(11, Y(t) - 3), class: "axis" }); l.textContent = num(t) + (t + step > roof ? k.say(0).replace(/^[-\d.,]+/, "") : ""); g.append(l);
+  }
+  trace = { V, line: svg("line", { y1: 0, y2: H - 4, stroke: "var(--ink)", "stroke-width": 1.5, visibility: "hidden" }) };
+  g.append(trace.line);
+  const runs = [[], [], [], []], ink = getComputedStyle(document.documentElement);
+  for (let i = 0; i < P.length - 1;) {
+    let j = i; const c = tone(v[bin(P[i][0])]);
+    while (j + 1 < P.length - 1 && tone(v[bin(P[j + 1][0])]) === c) j++;
+    runs[c].push(P.slice(i, j + 2).map(p => [p[2], p[3]]));
+    i = j + 1;
+  }
+  runs.forEach((r, c) => { if (r.length) L.polyline(r, { color: ink.getPropertyValue("--s" + c).trim(), weight: 4.5, interactive: false }).addTo(tinted); });
+  dots.remove(); tinted.addTo(oneRide).bringToBack(); if (casing) casing.bringToBack(); showDots();
+}
+
+// What each stat was at a point of the ride
+function valuesAt(d, only) {
+  const P = ride.points, S = ride.stats ? ride.stats.series : {}; let a = 0, b = P.length - 1;
+  while (b - a > 1) { const m = (a + b) >> 1; if (P[m][0] <= d) a = m; else b = m; }
+  const near = d - P[a][0] < P[b][0] - d ? a : b;
+  return Object.keys(kinds).filter(k => (S[k] || []).length && (!only || only.includes(k))).map(k => kinds[k].say(S[k][near]));
 }
 
 function pin(i, x, size, n) {
@@ -297,18 +386,23 @@ function cursor(d) {
     const w = Math.min(150, plot.end / 4), a = pointAt(Math.max(0, d - w)), b = pointAt(Math.min(plot.end, d + w)), g = Math.round((b[1] - a[1]) / ((b[0] - a[0]) || 1) * 100);
     text += ", " + high(p[1]) + " up" + (g > 0 ? ", climbing " + g + "%" : g < 0 ? ", descending " + -g + "%" : ", flat");
   }
-  readout(text);
+  if (trace) { trace.line.setAttribute("visibility", "visible"); trace.line.setAttribute("x1", x); trace.line.setAttribute("x2", x); }
+  const v = valuesAt(d, ["speed", "power", "heart", $("#stats").dataset.now]);
+  readout(text + (v.length ? ". " + v.join(", ") : ""));
 }
 
 function under(e) { const r = $("#plot").getBoundingClientRect(); return Math.min(plot.end, Math.max(0, (e.clientX - r.left) / plot.W * plot.end)); }
-$("#plot").addEventListener("pointermove", e => { if (plot && !playing) cursor(under(e)); });
-$("#plot").addEventListener("pointerleave", () => { if (!plot || playing) return; if (at >= 0) mark(at); else { plot.cursor.setAttribute("visibility", "hidden"); here.remove(); readout(); } });
-$("#plot").addEventListener("click", e => {
+const unmark = () => { if (plot) plot.cursor.setAttribute("visibility", "hidden"); if (trace) trace.line.setAttribute("visibility", "hidden"); here.remove(); };
+for (const chart of [$("#plot"), $("#trace")]) {
+chart.addEventListener("pointermove", e => { if (plot && !playing) cursor(under(e)); });
+chart.addEventListener("pointerleave", () => { if (!plot || playing) return; if (at >= 0) mark(at); else { unmark(); readout(); } });
+chart.addEventListener("click", e => {
   if (!plot || !ride.photos.length) return;
   const d = under(e); let best = 0;
   ride.photos.forEach((p, i) => { if (p.d != null && Math.abs(p.d - d) < Math.abs((ride.photos[best].d ?? 1e12) - d)) best = i; });
   stop(); go(best);
 });
+}
 
 /* ---------- photo ---------- */
 const icon = d => { const s = svg("svg", { width: 34, height: 34, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 2.5, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" }); s.append(svg("path", { d })); return s; };
@@ -331,7 +425,7 @@ function view(i) {
   prev.setAttribute("aria-label", "Previous photo"); next.setAttribute("aria-label", "Next photo"); prev.hidden = i === 0; next.hidden = i === ride.photos.length - 1;
   const shut = el("button", { id: "close", onclick: () => { stop(); location.replace("#ride/" + ride.id); } }, icon("M15 5l-7 7 7 7"), "Map"); shut.firstChild.setAttribute("width", 18); shut.firstChild.setAttribute("height", 18);
   const cap = el("div", { id: "caption" }, el("strong", { textContent: clock(p.s) }));
-  if (p.d != null) cap.append(el("span", { textContent: far(p.d) + " in" }));
+  if (p.d != null) cap.append(el("span", { textContent: [far(p.d) + " in", ...ride.points.length > 1 ? valuesAt(p.d, ["power", "heart"]) : []].join(", ") }));
   cap.append(el("span", { textContent: num(i + 1) + " of " + num(ride.photos.length) }), el("a", { href: (location.protocol === "https:" && immich ? immich : "http://" + location.hostname + ":2283") + "/photos/" + p.id, target: "_blank", rel: "noopener", textContent: "Open in Immich" }));
   box.replaceChildren(pic, prev, next, shut, cap);
   mark(i);
@@ -342,7 +436,7 @@ function closePhoto(refit = true) {
   if (at < 0) return;
   at = -1; $("#photo").hidden = true; $("#photo").replaceChildren(); $("#stage").classList.remove("viewing");
   for (const b of $("#pins").children) b.removeAttribute("aria-current");
-  here.remove(); if (plot) plot.cursor.setAttribute("visibility", "hidden");
+  unmark();
   map.invalidateSize({ animate: false }); if (refit) { fit(oneRide); readout(); }
 }
 

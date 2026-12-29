@@ -269,6 +269,60 @@ def smooth(a, d, reach=40):
     return out
 
 
+STATS = {"v": "speed", "w": "power", "h": "heart", "c": "cadence", "m": "temp"}
+
+
+def ride_stats(r, T, D, keep):
+    """Numbers and series for the ride page. The series line up with the points of the profile. For the owner only: public pages never get these."""
+    try:
+        with gzip.open(os.path.join(STATE, f"stats/{int(r['id'])}.json.gz"), "rt") as f:
+            s = json.load(f)
+    except (OSError, ValueError, EOFError):
+        s = None
+    out, starts = {}, np.arange(0, len(T), keep)
+    got = {k: np.array([np.nan if x is None else x for x in s[k]], float) for k in STATS if s and s.get(k)}
+    if len(T) > 1:
+        at = np.array(T, float)
+        for k, v in got.items():
+            ok = ~np.isnan(v)
+            if ok.sum() < 2:
+                continue
+            on = np.interp(at, np.array(s["t"], float)[ok], v[ok])
+            out[STATS[k]] = np.add.reduceat(on, starts) / np.diff(np.append(starts, len(at)))
+        if "speed" not in out:                                                 # from the route itself, until Strava's own is here
+            ends = np.minimum(starts + keep, len(at) - 1)
+            took = np.maximum(at[ends] - at[starts], 1)
+            v = (np.array(D)[ends] - np.array(D)[starts]) / took
+            v[-1] = v[-2] if len(v) > 1 else v[-1]
+            out["speed"] = v
+        if (len(T) - 1) % keep:                                                # the profile ends with an extra point
+            out = {k: np.append(v, v[-1]) for k, v in out.items()}
+    most = lambda k, a: a if a is not None else float(np.nanmax(got[k])) if k in got else None
+    mean = lambda k, a: a if a is not None else float(np.nanmean(got[k])) if k in got else None
+    meter = bool(r.get("meter"))
+    sums = {"speed": {"avg": r.get("dist", 0) / r["moving"] if r.get("moving") else None, "max": most("v", r.get("vmax"))},
+            "power": {"avg": mean("w", r.get("watts")), "np": r.get("np"), "max": most("w", r.get("wmax")), "kj": r.get("kj"), "meter": meter},
+            "heart": {"avg": mean("h", r.get("hr")), "max": most("h", r.get("hrmax"))},
+            "cadence": {"avg": r.get("cad"), "max": most("c", None)},
+            "temp": {"avg": mean("m", r.get("temp")), "max": most("m", None), "min": float(np.nanmin(got["m"])) if "m" in got else None}}
+    if meter and "w" in got:
+        sums["power"]["best"] = efforts(np.array(s["t"], float), np.nan_to_num(got["w"]))
+    return {"series": {k: [round(float(x), 2 if k == "speed" else 0) for x in v] for k, v in out.items()},
+            "sums": {k: v for k, v in sums.items() if v["avg"] is not None}, "waiting": s is None and any(r.get(k) for k in ("watts", "hr", "cad"))}
+
+
+def efforts(t, w):
+    """The highest average power held for some lengths of time: [[seconds, watts]]. Pauses count as 0 watts."""
+    n = int(t[-1] - t[0]) + 1
+    if len(t) < 2 or n > 400000:
+        return []
+    every = np.arange(n) + t[0]
+    k = np.searchsorted(t, every, side="right") - 1
+    power = np.where(every - t[k] < 10, w[k], 0)
+    total = np.concatenate([[0], np.cumsum(power)])
+    return [[s, round(float((total[s:] - total[:-s]).max() / s))] for s in (5, 60, 300, 1200, 3600) if n > s]
+
+
 def ride_detail(token, id):
     rides = rides_sorted()
     r = next((x for x in rides if x["id"] == id), None)
@@ -307,7 +361,7 @@ def ride_detail(token, id):
     if P and (len(P) - 1) % keep:
         points.append([round(D[-1]), round(A[-1], 1) if A else None, P[-1][0], P[-1][1], T[-1]])
     return {"id": id, "name": r["name"], "type": r["type"], "local": r.get("local"), "clock": (r["start"] + offset) % 86400, "dist": r.get("dist", 0),
-            "climb": r.get("climb", 0), "moving": r.get("moving", 0), "line": r.get("line", ""), "points": points, "photos": shown}
+            "climb": r.get("climb", 0), "moving": r.get("moving", 0), "line": r.get("line", ""), "points": points, "photos": shown, "stats": ride_stats(r, T, D, keep)}
 
 
 try:

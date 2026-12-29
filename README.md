@@ -3,6 +3,7 @@
 A dashboard that pulls your rides from Strava and shows them on a map with the matching photos from [Immich](https://immich.app).
 
 - **Stage profiles.** Each ride gets an elevation profile with your photos pinned where you took them. Move along it to follow the ride, or play the photos in order.
+- **Ride statistics.** Speed, power, heart rate, cadence and temperature, whatever your ride has on Strava. Each gets its own chart under the profile, colors the route on the map, and shows its averages and highs. With a power meter you also get your best 5 seconds to 1 hour. Only you see these: they're never on public pages.
 - **All your rides on one map**, with search and grouping by year or country.
 - **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Terrain comes in four colors, with the route, lakes, pass flags and a title plaque to glue in. Downloads are 3MF files with the colors set, or one-color STL files.
 - **Friends.** Rides are tagged with the people Immich recognizes in their photos. Add or remove friends yourself, and filter rides by who was there.
@@ -29,7 +30,7 @@ You need Docker, a running Immich (version 3) and a Strava account.
 
 The dashboard uses whatever sign-on Immich is set up with, and shows its button on the sign-in page. In your provider's settings, add the dashboard's address followed by `/oauth` as another redirect address, for example `https://rides.example.com/oauth` and `http://localhost:3033/oauth`. Nothing needs to change here. If your provider lets anyone sign in, as Google does, turn off **Auto register** in Immich's OAuth settings, or strangers can create accounts on your Immich.
 
-Strava limits how much an app can download per day, so the full routes of a long history can take a few days. Rides with photos come first.
+Strava limits how much an app can download per day, so the full routes and statistics of a long history can take a few days. Rides with photos come first.
 
 ## Add locations to photos
 

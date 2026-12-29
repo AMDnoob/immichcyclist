@@ -2,10 +2,11 @@
 
   python main.py preview   look only: writes report.csv and changes nothing
   python main.py apply     add the locations (only after a preview)
-  python main.py prepare   get ride details and routes for the ride dashboard
+  python main.py prepare   get ride details, routes and stats for the ride dashboard
   python main.py serve     keep running: checks for new photos and rides every 6 hours
                            (only once "apply" has been run), and slowly downloads the
-                           full route of every ride for the dashboard
+                           full route and the stats (power, heart rate and so on) of
+                           every ride for the dashboard
 
 Where a location comes from, in this order:
   strava  your position on the Strava ride at the moment the photo was taken
@@ -105,7 +106,7 @@ class Strava:
         name = f"activities-{i}.json"
         known = load(name, {})
         params, page = {"per_page": 200}, 1
-        if known and all("dist" in a and "who" in a for a in known.values()):
+        if known and all("dist" in a and "who" in a and "hr" in a for a in known.values()):
             params["after"] = int(time.time() - 60 * 86400)
         while True:
             batch = self.get("/athlete/activities", page=page, **params) or []
@@ -116,13 +117,18 @@ class Strava:
                                            "local": a.get("start_date_local"), "dist": a.get("distance") or 0,
                                            "climb": a.get("total_elevation_gain") or 0, "moving": a.get("moving_time") or 0,
                                            "line": (a.get("map") or {}).get("summary_polyline") or "",
-                                           "who": a.get("visibility") or ("only_me" if a.get("private") else None)}      # who can see it on Strava
+                                           "who": a.get("visibility") or ("only_me" if a.get("private") else None),      # who can see it on Strava
+                                           "watts": a.get("average_watts"), "np": a.get("weighted_average_watts"), "wmax": a.get("max_watts"),
+                                           "meter": bool(a.get("device_watts")), "kj": a.get("kilojoules"),             # meter: measured, not estimated by Strava
+                                           "hr": a.get("average_heartrate"), "hrmax": a.get("max_heartrate"),
+                                           "cad": a.get("average_cadence"), "temp": a.get("average_temp"), "vmax": a.get("max_speed")}
             if len(batch) < 200:
                 break
             page += 1
         for a in known.values():
             a.setdefault("dist", 0)
             a.setdefault("who", "only_me")                                     # gone from Strava: treat as private
+            a.setdefault("hr", None)
         save(name, known)
         return sorted(known.values(), key=lambda a: a["start"])
 
@@ -136,6 +142,29 @@ class Strava:
                  "a": s["altitude"]["data"] if ok and "altitude" in s else []}
             save_track(a["id"], t)
         return t
+
+
+    def stats(self, a):
+        """Speed, power, heart rate, cadence and temperature through the ride. Saved even when empty, so it isn't asked for again."""
+        s = self.get(f"/activities/{a['id']}/streams", keys="time," + ",".join(STREAMS.values()), key_by_type="true") or {}
+        t = (s.get("time") or {}).get("data") or []
+        out = {"t": t}
+        for k, name in STREAMS.items():
+            v = (s.get(name) or {}).get("data") or []
+            if t and len(v) == len(t) and any(x is not None for x in v):
+                out[k] = v
+        pack(f"stats/{a['id']}.json.gz", out)
+
+
+STREAMS = {"v": "velocity_smooth", "w": "watts", "h": "heartrate", "c": "cadence", "m": "temp"}
+
+
+def pack(name, data):
+    os.makedirs(os.path.dirname(path(name)), exist_ok=True)
+    tmp = path(name) + ".tmp"
+    with gzip.open(tmp, "wt") as f:
+        json.dump(data, f)
+    os.replace(tmp, path(name))
 
 
 def load_track(id):
@@ -299,23 +328,33 @@ def note_for_dashboard(im, rides, everything):
 
 
 def fill_routes(only_photos=False, share=0.8):
-    """Downloads full routes: rides with photos first, then the newest. Leaves part of Strava's limit unused."""
+    """Downloads full routes and stats: rides with photos first, then the newest. Leaves part of Strava's limit unused."""
     with open(USERS) as f:
         cfg = json.load(f)
     known = load("activities-0.json", {})
     first = [str(i) for i in load("dashboard.json", {}).get("with_photos", [])]
     order = first + ([] if only_photos else sorted((k for k in known if k not in set(first)), key=lambda k: -known[k]["start"]))
     todo = [k for k in order if k in known and not os.path.exists(path(f"tracks/{k}.json.gz"))]
-    if not todo:
+    extra = [k for k in order if k in known and any(known[k].get(x) for x in ("watts", "hr", "cad")) and not os.path.exists(path(f"stats/{k}.json.gz"))]
+    if not todo and not extra:
         return 0
-    st, got = Strava(cfg, 0, cfg["users"][0]), 0
+    st, got, more = Strava(cfg, 0, cfg["users"][0]), 0, 0
+    full = lambda: st.used[0] >= st.cap[0] * share or st.used[1] >= st.cap[1] * share
     for k in todo:
-        if st.used[0] >= st.cap[0] * share or st.used[1] >= st.cap[1] * share:
+        if full():
             break
         st.track(known[k], full=True)
         got += 1
-    print(f"Routes for the dashboard: {got} downloaded, {len(todo) - got} to go", flush=True)
-    return len(todo) - got
+    for k in extra:
+        if full():
+            break
+        st.stats(known[k])
+        more += 1
+    if todo:
+        print(f"Routes for the dashboard: {got} downloaded, {len(todo) - got} to go", flush=True)
+    if extra:
+        print(f"Ride stats for the dashboard: {more} downloaded, {len(extra) - more} to go", flush=True)
+    return len(todo) - got + len(extra) - more
 
 
 def prepare():
@@ -329,7 +368,7 @@ def prepare():
     print(f"{len(rides)} activities, {n} with photos")
     left = fill_routes(only_photos=True, share=0.95)
     if left:
-        print(f"Strava's 15-minute limit was reached. The last {left} routes will download by themselves.")
+        print(f"Strava's 15-minute limit was reached. The last {left} downloads will happen by themselves.")
 
 
 def run(apply):
