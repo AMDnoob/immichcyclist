@@ -1,20 +1,22 @@
 """immichcyclist: your Strava rides on a map, with the photos you took along the way.
 
 Photos come from Immich, an Apple Photos library, or both. With Immich, sign-in uses your Immich account,
-and only the Immich user whose rides these are can open the dashboard. Without it, there's one password.
+and only the Immich user whose rides these are, and friends they invite, can open the dashboard. Friends get their own (see riders.py).
+Without Immich, there's one password.
 """
-import base64, bisect, gzip, hashlib, hmac, html, io, json, math, os, re, secrets, shutil, threading, time
+import base64, bisect, gzip, hashlib, hmac, html, http.client, io, json, math, os, re, secrets, shutil, threading, time
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 import numpy as np
 import requests
 from PIL import Image, ImageOps
-import apple, friends, landmarks, prints, shares, stories
+import apple, copying, friends, landmarks, prints, riders, shares, stories
 
 IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").strip().rstrip("/")
 IMMICH = IMMICH and IMMICH + "/api"                                       # empty when only Apple Photos is used
+RIDER = os.environ.get("RIDER", "")                                       # set when this process belongs to one of the friends in riders.py
 SYNC = os.environ.get("SYNC_URL", "").rstrip("/")                         # the container that gets rides from Strava
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "") if not IMMICH else ""  # for signing in without Immich
 STATE = os.environ.get("STATE_DIR", "/state")
@@ -31,7 +33,8 @@ CSP = ("default-src 'self'; img-src 'self' data: blob: https://tile.openstreetma
 lock = threading.Lock()
 sessions, failures = {}, []      # failures: (time, email)
 places = {}                       # ride id -> country
-photos = {"at": 0, "list": [], "busy": False}
+photos = {"at": 0, "list": [], "all": [], "busy": False}
+pending = {}                      # waiting for Strava: state -> (who, until)
 merged = {"key": None, "list": []}
 
 
@@ -86,35 +89,77 @@ def allowed(token):
     if not IMMICH:
         until, _, mark = token.partition(".")
         return bool(PASSWORD) and until.isdigit() and int(until) > time.time() and hmac.compare_digest(mark, sealed(until))
+    who, owner = whose(token), load("dashboard.json", {}).get("owner")
+    return bool(who) and who == (RIDER or owner)
+
+
+def whose(token):
+    """The Immich user a sign-in belongs to, or None."""
+    if not token or not IMMICH:
+        return None
     with lock:
-        if sessions.get(token, 0) > time.time():
-            return True
+        until, who = sessions.get(token, (0, None))
+    if until > time.time():
+        return who
     r = requests.get(IMMICH + "/users/me", headers=auth(token), timeout=15)
-    owner = load("dashboard.json", {}).get("owner")
-    if r.status_code != 200 or not owner or r.json().get("id") != owner:
-        return False
+    who = r.json().get("id") if r.status_code == 200 else None
+    if not who or not re.fullmatch(UUID, who):
+        return None
     with lock:
-        sessions[token] = time.time() + 300
-    return True
+        if len(sessions) > 1000:
+            sessions.clear()
+        sessions[token] = (time.time() + 300, who)
+    return who
 
 
-def fetch_photos(token):
-    clocks, out, page = load("dashboard.json", {}).get("clocks", []), [], 1 if IMMICH else None
+def guest(token):
+    """The Immich user id of an invited friend, or None. The owner isn't a guest."""
+    if RIDER:
+        return None
+    who = whose(token)
+    return who if who and who != load("dashboard.json", {}).get("owner") and who in riders.load() else None
+
+
+def tell_sync(what, **data):
+    """Talks to the part that knows the Strava keys. Returns (worked, answer)."""
+    try:
+        with open(os.environ.get("SYNC_KEY_FILE") or os.path.join(STATE, "key.json")) as f:
+            key = json.load(f)
+    except (OSError, ValueError):
+        raise requests.RequestException("the Strava part isn't ready")
+    r = requests.post(f"{SYNC}/{what}", json=data, headers={"X-Key": key}, timeout=60)
+    try:
+        d = r.json()
+    except ValueError:
+        d = {}
+    return r.status_code == 200, d
+
+
+def immich_items(token, trash=False):
+    """Everything in Immich that isn't hidden, as Immich describes it."""
+    page = 1
     while page:
-        r = requests.post(IMMICH + "/search/metadata", headers=auth(token), json={"withExif": True, "withPeople": True, "size": 1000, "page": page}, timeout=120)
+        want = {"withExif": True, "withPeople": True, "size": 1000, "page": page, **({"withDeleted": True} if trash else {})}
+        r = requests.post(IMMICH + "/search/metadata", headers=auth(token), json=want, timeout=120)
         r.raise_for_status()
         a = r.json()["assets"]
         for x in a["items"]:
-            if x.get("visibility") in ("hidden", "locked") or x.get("isTrashed"):
-                continue
-            e = x.get("exifInfo") or {}
-            when = right({"when": utc(x["fileCreatedAt"]), "camera": e.get("model") or ""}, clocks)
-            base, ext = os.path.splitext(x["originalFileName"])
-            out.append({"id": x["id"], "when": when, "lat": e.get("latitude"), "lon": e.get("longitude"), "video": x["type"] == "VIDEO", "edited": x.get("updatedAt"),
-                        "base": base.lower(), "raw": ext.lower() in RAW, "camera": e.get("model") or "", "w": e.get("exifImageWidth") or 0, "h": e.get("exifImageHeight") or 0, "size": e.get("fileSizeInByte") or 0,
-                        "people": sorted({friends.tidy(q["name"]) for q in x.get("people") or [] if q.get("name") and not q.get("isHidden")})})
+            if x.get("visibility") not in ("hidden", "locked") and (trash or not x.get("isTrashed")):
+                yield x
         page = int(a["nextPage"]) if a.get("nextPage") else None
-    return without_raw(out)
+
+
+def fetch_photos(token, trash=False, plain=False):
+    """Immich's photos, in this dashboard's own words. plain: with the times as they are, even where a camera's clock was off."""
+    clocks, out = [] if plain else load("dashboard.json", {}).get("clocks", []), []
+    for x in immich_items(token, trash):
+        e = x.get("exifInfo") or {}
+        when = right({"when": utc(x["fileCreatedAt"]), "camera": e.get("model") or ""}, clocks)
+        base, ext = os.path.splitext(x["originalFileName"])
+        out.append({"id": x["id"], "when": when, "lat": e.get("latitude"), "lon": e.get("longitude"), "video": x["type"] == "VIDEO", "edited": x.get("updatedAt"),
+                    "base": base.lower(), "raw": ext.lower() in RAW, "camera": e.get("model") or "", "w": e.get("exifImageWidth") or 0, "h": e.get("exifImageHeight") or 0, "size": e.get("fileSizeInByte") or 0,
+                    "people": sorted({friends.tidy(q["name"]) for q in x.get("people") or [] if q.get("name") and not q.get("isHidden")})})
+    return out
 
 
 def without_raw(out):
@@ -133,12 +178,15 @@ def all_photos(token):
     seen = immich_photos(token) if IMMICH else []
     if not own:
         return seen
-    clocks = load("dashboard.json", {}).get("clocks", [])
-    key = (id(seen), id(own), json.dumps(clocks))
+    clocks, times = load("dashboard.json", {}).get("clocks", []), [(r["start"], r["end"]) for r in rides_sorted()]
+    key = (id(seen), id(own), json.dumps(clocks), len(times))
     with lock:
         if merged["key"] == key:
             return merged["list"]
-    out = apple.merge(seen, without_raw([dict(p, when=right(p, clocks)) for p in own]))
+    with lock:
+        every = photos["all"]
+    mine = apple.on_time([dict(p, when=right(p, clocks)) for p in own], every, times)
+    out = apple.merge(seen, without_raw(mine))
     with lock:
         merged.update(key=key, list=out, of=(seen, own))                       # "of" keeps both lists alive, so their ids stay theirs
     return out
@@ -166,7 +214,7 @@ def immich_photos(token):
         try:
             new = fetch_photos(token)
             with lock:
-                photos.update(at=time.time(), list=new)
+                photos.update(at=time.time(), list=without_raw(new), all=new)
         finally:
             with lock:
                 photos["busy"] = False
@@ -183,6 +231,50 @@ def immich_photos(token):
                     break
     with lock:
         return photos["list"]
+
+
+def to_copy(token):
+    """What copying.py would copy: (photos only in Apple Photos, photos whose raw file isn't in Immich, all Apple photos)"""
+    there = fetch_photos(token, trash=True, plain=True)
+    own = apple.on_time(apple.photos(), there, [(r["start"], r["end"]) for r in rides_sorted()])
+    return (*copying.missing(own, there), own)
+
+
+counted = {"at": 0}
+
+
+def copy_status(token, look=True):
+    if RIDER or not IMMICH or not apple.photos():
+        return {"can": False}
+    out = {"can": True, "unchecked": copying.unchecked(), **{k: copying.state[k] for k in ("running", "phase", "done", "total", "failed", "error")}}
+    if look and not out["running"]:
+        with lock:
+            old = time.time() - counted["at"] > 60
+        if old:
+            new, pairs, _ = to_copy(token)
+            r = requests.get(IMMICH + "/server/storage", headers=auth(token), timeout=20)
+            with lock:
+                counted.update(at=time.time(), new=len(new), videos=sum(p["video"] for p in new), pairs=len(pairs), pairsize=len(pairs) * 20_000_000,
+                               size=sum(p["size"] * 1.15 for p in new), free=r.json().get("diskAvailableRaw") if r.status_code == 200 else None)
+        out.update({k: counted.get(k) for k in ("new", "videos", "pairs", "pairsize", "size", "free")})
+    return out
+
+
+def copy_start(token, raws):
+    new, pairs, own = to_copy(token)
+
+    def done(id, ids):                         # a caption moves along with its photo
+        text = stories.load()["photos"].get(id)
+        if text:
+            for x in ids:
+                stories.change("photos", x, text)
+        counted["at"] = 0
+        with lock:
+            if photos["at"] and time.time() - photos["at"] > 300:
+                photos["at"] = 1
+    if SYNC and not tell_sync("hold", on=True)[0]:                             # places come from a photo's time, so they wait until that's right
+        raise requests.RequestException
+    copying.start(IMMICH, token, new, pairs if raws else [], lambda: immich_items(token), own, done, lambda: SYNC and tell_sync("hold", on=False))
 
 
 def shapes(name="countries.json"):
@@ -1026,7 +1118,7 @@ class Handler(BaseHTTPRequestHandler):
                 return back("refused")
             if not load("dashboard.json", {}).get("owner"):
                 return back("empty")
-            if not allowed(token):
+            if not allowed(token) and not guest(token):
                 requests.post(IMMICH + "/auth/logout", headers=auth(token), timeout=10)
                 return back("other")
         except requests.RequestException:
@@ -1037,7 +1129,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         size = int(self.headers.get("Content-Length") or 0)
-        if urlsplit(self.path).path == "/api/share/file":
+        if urlsplit(self.path).path == "/api/share/file" and not RIDER:
             return self.add_ride(size)
         if not 0 <= size < 500000:
             self.close_connection = True
@@ -1053,6 +1145,17 @@ class Handler(BaseHTTPRequestHandler):
                 except requests.RequestException:
                     pass
             return self.send({}, extra=[("Set-Cookie", "immichcyclist=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
+        if RIDER and (self.path.startswith(("/share/", "/api/share", "/api/oauth")) or self.path == "/api/login"):
+            return self.send({"error": "not found"}, 404)
+        if self.path in ("/api/riders", "/api/copy", "/api/strava/start", "/api/strava/leave") and not RIDER:
+            return self.manage(body)
+        if self.path in ("/api/print", "/api/sync", "/api/words", "/api/friends", "/api/share"):
+            try:
+                who = guest(self.token())
+            except requests.RequestException:
+                return self.send({"error": "Immich isn't answering. Check that it's running."}, 502)
+            if who:
+                return self.for_guest(who, self.path, body)
         if self.path == "/api/print":
             return self.make(body)
         m = re.fullmatch(rf"/share/({shares.ID})/print(\?draft)?", self.path)
@@ -1101,9 +1204,117 @@ class Handler(BaseHTTPRequestHandler):
         token = r.json()["accessToken"]
         if not load("dashboard.json", {}).get("owner"):
             return self.send({"error": "Your rides aren't here yet. Run the dashboard setup again to fetch them from Strava."}, 503)
-        if not allowed(token):
-            return self.send({"error": "This account isn't the one these rides belong to."}, 403)
+        try:
+            if not allowed(token) and not guest(token):
+                requests.post(IMMICH + "/auth/logout", headers=auth(token), timeout=10)
+                return self.send({"error": "This account can't use this dashboard. Ask its owner to invite you."}, 403)
+        except requests.RequestException:
+            return self.send({"error": "Immich isn't answering. Check that it's running."}, 502)
         self.send({}, extra=[self.session(token)])
+
+    def for_guest(self, who, path, body):
+        """An invited friend's request goes to their own process. Everything that isn't on the list is refused."""
+        if not riders.MAY.fullmatch(path):
+            return self.send({"error": "not found"}, 404)
+        if not riders.connected(who):
+            return self.send({"error": "Connect your Strava first."}, 409)
+        try:
+            riders.pass_on(self, riders.door(who, os.path.abspath(__file__), os.path.join(STATE, "key.json")), body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except (OSError, http.client.HTTPException) as e:
+            print("rider:", type(e).__name__, e, flush=True)
+            self.close_connection = True
+            try:
+                self.send({"error": "Your rides can't be opened right now. Try again in a minute."}, 502)
+            except OSError:
+                pass
+
+    def riders_list(self, token):
+        """People with an account on this Immich, and whether they can use this dashboard."""
+        if not IMMICH:
+            return {"people": [], "can": False}
+        r = requests.get(IMMICH + "/users", headers=auth(token), timeout=20)
+        r.raise_for_status()
+        in_, me = riders.load(), whose(token)
+        return {"can": bool(SYNC), "client": load("strava.json", {}).get("client"), "most": riders.MOST, "here": self.here(),
+                "people": [{"id": u["id"], "name": friends.tidy(u.get("name") or u.get("email") or ""), "email": u.get("email", ""), "invited": u["id"] in in_, "connected": riders.connected(u["id"])} for u in r.json() if u["id"] != me]}
+
+    def manage(self, body):
+        """Invites, copying to Immich, and connecting or disconnecting Strava."""
+        try:
+            if "application/json" not in self.headers.get("Content-Type", ""):
+                return self.send({"error": "not found"}, 404)
+            token = self.token()
+            who, owner = guest(token), allowed(token)
+            if not who and not owner:
+                return self.send({"error": "sign in"}, 401)
+            want = json.loads(body)
+            if self.path == "/api/strava/start":
+                client = load("strava.json", {}).get("client")
+                if not client or not SYNC:
+                    return self.send({"error": "Strava isn't set up on this dashboard."}, 503)
+                state = secrets.token_urlsafe(32)
+                with lock:
+                    for k in [k for k, v in pending.items() if v[1] < time.time()]:
+                        del pending[k]
+                    pending[state] = (who or "owner", time.time() + 900)
+                url = "https://www.strava.com/oauth/authorize?" + urlencode({"client_id": client, "response_type": "code", "redirect_uri": self.here() + "/strava", "approval_prompt": "auto", "scope": "read,activity:read_all", "state": state})
+                return self.send({"url": url}, extra=[("Set-Cookie", f"immichcyclist_strava={state}; Path=/strava; Max-Age=900; HttpOnly; SameSite=Lax{self.secure()}")])
+            if self.path == "/api/strava/leave":
+                if not who:
+                    return self.send({"error": "not found"}, 404)
+                ok, d = tell_sync("leave", rider=who)
+                if not ok:
+                    return self.send({"error": d.get("error") or "That didn't work. Try again."}, 502)
+                riders.forget(who)
+                return self.send({})
+            if not owner:
+                return self.send({"error": "not found"}, 404)
+            if self.path == "/api/copy":
+                if want["do"] == "stop":
+                    copying.state["stop"] = True
+                elif want["do"] == "start" and copy_status(token, False)["can"] and not copying.state["running"]:
+                    copy_start(token, bool(want.get("raws")))
+                return self.send(copy_status(token, False))
+            found = next(p for p in self.riders_list(token)["people"] if p["id"] == want["id"])
+            if not want["on"] and found["connected"]:                           # their Strava data doesn't stay behind
+                ok, d = tell_sync("leave", rider=found["id"])
+                if not ok:
+                    return self.send({"error": d.get("error") or "That didn't work. Try again."}, 502)
+            riders.invite(found["id"], found["name"], bool(want["on"]))
+            if not want["on"]:
+                riders.forget(found["id"])
+            self.send(self.riders_list(token))
+        except StopIteration:
+            self.send({"error": "That person doesn't have an account on your Immich."}, 404)
+        except requests.RequestException:
+            self.send({"error": "Immich or the Strava part isn't answering. Check that both are running."}, 502)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            self.send({"error": str(e) if type(e) is ValueError and str(e).startswith("Strava allows") else "That didn't work. Close this and try again."}, 400)
+
+    def strava_finish(self):
+        """Strava sends the browser back here. The person was known when they left, and it has to be the same browser."""
+        def back(problem=""):
+            self.send(b"", 302, "text/plain", [("Location", "/" + (f"?strava={problem}" if problem else "")), ("Cache-Control", "no-store"), ("Set-Cookie", "immichcyclist_strava=; Path=/strava; Max-Age=0; HttpOnly; SameSite=Lax")])
+        given, state = parse_qs(urlsplit(self.path).query), self.cookie("immichcyclist_strava") or ""
+        with lock:
+            who, until = pending.pop(state, (None, 0)) if state and hmac.compare_digest(state.encode(), given.get("state", [""])[0].encode()) else (None, 0)
+        if not who or until < time.time():
+            return back("expired")
+        if "code" not in given:
+            return back("canceled")
+        if not {"activity:read", "activity:read_all"} & set(given.get("scope", [""])[0].split(",")):
+            return back("scope")
+        if who != "owner" and who not in riders.load():
+            return back("refused")
+        try:
+            ok, d = tell_sync("join", rider=who, code=given["code"][0])
+        except requests.RequestException:
+            return back("down")
+        if ok and who != "owner":
+            riders.stop(who)
+        back("" if ok else d.get("why") or "refused")
 
     def friend(self, body):
         try:
@@ -1219,11 +1430,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if not allowed(self.token()):
                     return self.send({"error": "sign in"}, 401)
-                requests.post(SYNC + "/check", timeout=10).raise_for_status()
+                if not tell_sync("check")[0]:
+                    raise requests.RequestException
             except requests.RequestException:
                 return self.send({"error": "The part that gets rides from Strava isn't running."}, 502)
-        s, rides = load("status.json", {}), rides_sorted()
-        self.send({"can": bool(SYNC), "at": s.get("at"), "problem": s.get("problem", ""), "now": time.time(), "count": len(rides), "latest": rides[-1]["id"] if rides else None})
+        s, rides = load("status.json", {}), rides_sorted()                      # left: routes still to come
+        self.send({"can": bool(SYNC), "at": s.get("at"), "problem": s.get("problem", ""), "left": s.get("left", 0), "now": time.time(), "count": len(rides), "latest": rides[-1]["id"] if rides else None})
 
     def words(self, body):
         """Saves a story for a ride, or a caption for a photo."""
@@ -1323,7 +1535,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         try:
-            if path == "/oauth" and IMMICH:
+            if path == "/strava" and not RIDER:
+                return self.strava_finish()
+            if path == "/oauth" and IMMICH and not RIDER:
                 return self.oauth_finish()
             if path == "/api/signin":
                 return self.send(signin(), extra=[("Cache-Control", "no-store")])
@@ -1333,11 +1547,24 @@ class Handler(BaseHTTPRequestHandler):
             if not path.startswith("/api/"):
                 return self.static("index.html" if path == "/" else path.lstrip("/"))
             token = self.token()
+            if RIDER and path.startswith("/api/share"):
+                return self.send({"error": "not found"}, 404)
+            who = guest(token)
+            if path == "/api/me":
+                if who or allowed(token):
+                    return self.send({"owner": not who and not RIDER, "connected": not who or riders.connected(who), "can": bool(SYNC and load("strava.json", {}).get("client"))})
+            elif who:
+                return self.for_guest(who, path, None)
             if not allowed(token):
                 return self.send({"error": "sign in"}, 401)
+            if path == "/api/riders" and not RIDER:
+                return self.send(self.riders_list(token))
+            if path == "/api/copy" and not RIDER:
+                return self.send(copy_status(token))
             if path == "/api/config":
                 printer = prints.settings(os.path.join(STATE, "printer.3mf"))
-                return self.send({"immich": PUBLIC_IMMICH, "bed": printer[2] if printer else BED, "project": bool(printer), "site": PUBLIC_SITE, "notice": apple.state["problem"]})
+                return self.send({"immich": PUBLIC_IMMICH, "bed": printer[2] if printer else BED, "project": bool(printer), "site": PUBLIC_SITE, "guest": bool(RIDER),
+                                  "notice": apple.state["problem"] or ("Copying photos to Immich isn't finished. Open Settings to continue." if not RIDER and not copying.state["running"] and copying.unchecked() else "")})
             if path == "/api/sync":
                 return self.sync(False)
             if path == "/api/rides":
@@ -1369,7 +1596,7 @@ class Handler(BaseHTTPRequestHandler):
         with open(full, "rb") as f:
             body = f.read()
         ext = os.path.splitext(full)[1]
-        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js", "print.css", "share.html", "share.js", "sharing.js", "along.js", "along.css") else "max-age=604800")])
+        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js", "print.css", "share.html", "share.js", "sharing.js", "along.js", "along.css", "settings.js") else "max-age=604800")])
 
     def media(self, token, id, size):
         if apple.find(id):
@@ -1401,8 +1628,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and RIDER:
+    threading.Thread(target=place_rides, daemon=True).start()
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+elif __name__ == "__main__":
     print(f"immichcyclist is running on port {PORT}", flush=True)
+    threading.Thread(target=riders.tidy, daemon=True).start()
     threading.Thread(target=place_rides, daemon=True).start()
     threading.Thread(target=watch_inbox, daemon=True).start()
     threading.Thread(target=apple.watch, daemon=True).start()

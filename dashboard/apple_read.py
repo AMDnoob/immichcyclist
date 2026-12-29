@@ -33,7 +33,7 @@ def read(library, output, work, began):
             camera = (p.exif_info and p.exif_info.camera_model) or ""
         except Exception:
             camera = ""
-        out.append({"id": p.uuid.lower(), "name": p.original_filename or "", "when": p.date.timestamp(), "lat": lat, "lon": lon, "video": bool(p.ismovie),
+        out.append({"id": p.uuid.lower(), "name": p.original_filename or "", "when": p.date.timestamp(), "zone": p.date.utcoffset().total_seconds() if p.date.tzinfo else 0, "favorite": bool(p.favorite), "lat": lat, "lon": lon, "video": bool(p.ismovie),
                     "edited": p.date_modified.isoformat() if p.date_modified else None, "camera": camera,
                     "w": p.original_width or 0, "h": p.original_height or 0, "size": p.original_filesize or 0,
                     "people": sorted({n for n in p.persons if n and n != UNKNOWN})})

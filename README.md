@@ -9,25 +9,31 @@ A dashboard that pulls your rides from Strava and shows them on a map with the m
 - **All your rides on one map**, with search and grouping by year or country.
 - **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Terrain comes in four colors, with the route, lakes, pass flags, small picture frames and a title plaque to glue in. Downloads are 3MF files with the colors set, or one-color STL files.
 - **New rides by themselves.** Strava is checked every 15 minutes, and you can choose **Check now**. If Strava needs you to connect again, the dashboard says so.
-- **Friends.** Rides are tagged with the people Immich recognizes in their photos. Add or remove friends yourself, and filter rides by who was there.
+- **Invite other riders.** Up to 9 friends with an account on your Immich can connect their own Strava. Everyone sees only their own rides and photos.
+- **Friends in photos.** Rides are tagged with the people Immich recognizes in their photos. Add or remove friends yourself, and filter rides by who was there.
 - **Public country pages.** Share a country's rides with a link. Other riders can download routes as GPX, take just a part, or plan a new route on the roads you've ridden.
 - **Locations for camera photos.** Photos without GPS get one from your position on the ride at that moment. Photos that already have a location are never changed.
 
 ## Set it up
 
-You need Docker, a Strava account, and your photos in Immich (version 3), in Apple Photos on a Mac, or in both.
+You need [Docker](https://docs.docker.com/get-docker/), Python 3, and a Strava account with a paid subscription, which Strava asks of anyone who makes an app. Your photos can be in Immich (version 3), in Apple Photos on a Mac, or in both.
 
-1. Copy `.env.example` to `.env` and set `IMMICH_URL`. For Apple Photos, see [below](#apple-photos).
-2. Run `python3 connect_strava.py`. It walks you through connecting Strava and writes `users.json`. The Immich API key needs `user.read`, `asset.read` and `asset.update`.
-3. Build it and fetch your rides:
+Download this repo (**Code**, then **Download ZIP**, or `git clone`), open a terminal in its folder, and run:
 
-   ```
-   docker compose build
-   docker compose run --rm sync prepare
-   docker compose up -d
-   ```
+```
+python3 setup.py
+```
 
-4. Open http://localhost:3033 and sign in with your Immich account, or with your `DASHBOARD_PASSWORD` if you don't use Immich.
+It asks where your photos are, walks you through connecting Strava, and opens the dashboard at http://localhost:3033. Run it again to change an answer. If Strava ever stops accepting the connection, run `python3 setup.py strava`.
+
+<details>
+<summary>Set it up by hand instead</summary>
+
+1. Copy `.env.example` to `.env` and fill it in. For Apple Photos, see [below](#apple-photos).
+2. Copy `users.example.json` to `users.json` and fill it in. The Immich API key needs `user.read`, `asset.read` and `asset.update`. The Strava refresh token needs the scope `activity:read_all`.
+3. Run `docker compose build`, `docker compose run --rm sync prepare` and `docker compose up -d`.
+
+</details>
 
 ### Single sign-on
 
@@ -44,11 +50,12 @@ The dashboard can read the library that the Photos app keeps on a Mac. It opens 
 
 If the library can't be read, macOS may be blocking Docker. Open **System Settings**, **Privacy & Security**, **Full Disk Access**, turn on Docker, and restart it.
 
+- **Copy what's missing to Immich.** Open **Settings** in the dashboard to copy the photos and videos that are only in Apple Photos. Dates, places, favorites, live photos, raw files and edits come along, nothing is deleted, and it continues where it stopped.
 - **Both at once.** A photo that's in Immich and Apple Photos is shown once, from Immich. They're matched by name, size, camera and time.
 - **iCloud.** If your Mac keeps only small copies, you'll see those. Videos that are only in iCloud can't play. To fix both, choose **Download Originals to this Mac** in the Photos settings.
 - **Left out:** hidden photos, screenshots, shared albums, and things sent to you that you haven't saved.
 - **After a macOS update** the library's layout can change. The dashboard then keeps showing the last good list and tells you. A newer version of [osxphotos](https://github.com/RhetTbull/osxphotos), which it uses for reading, usually fixes that: change its number in `dashboard/Dockerfile` and build again.
-- **Cameras without GPS** are placed by the time of the photo. If a camera's clock was off, or set to another time zone, add it to the `clocks` in `state/settings.json`, as described at the top of `sync/main.py`.
+- **Cameras without GPS** are placed by the time of the photo. Apple Photos takes that time as your Mac's own, so photos from abroad can be hours off. The dashboard corrects them where it can tell: from the same camera's photos in Immich, or from the time zone your phone was in, if that puts more of them on rides. If a camera's clock was simply wrong, add it to the `clocks` in `state/settings.json`, as described at the top of `sync/main.py`.
 
 ## Add locations to photos
 
@@ -133,7 +140,19 @@ Choose **Write about this day** on a ride to add its story, and **Add a caption*
 
 The landscape comes from [Mapterhorn](https://mapterhorn.com) (heights) and [EOxCloudless](https://cloudless.eox.at) (satellite pictures). The browser loads both directly, so those services see roughly which area is being viewed. The satellite pictures are free for non-commercial use only. If you make money with your pages, you need a license from EOX or another source in `dashboard/along.js`.
 
-## Friends
+## Other riders
+
+Friends can use your dashboard with their own Strava.
+
+1. Give each friend an account on your Immich (**Administration**, **Users**). Their photos go there.
+2. In your [Strava API settings](https://www.strava.com/settings/api), set **Authorization Callback Domain** to your dashboard's address, without `https://`, and raise the athlete limit to 10. Strava reviews apps that need more than that.
+3. In the dashboard, open **Settings**, choose **Invite**, and send them the link. They sign in with their Immich account and choose **Connect with Strava**.
+
+Everyone gets their own folder, in `state/riders` and `shares/riders`, and their own process, which only answers them. Strava allows its data to be shown only to the person it belongs to, so you can't see your friends' rides in the dashboard, and they can't see yours. The files are on your computer, though, so your friends have to trust you with them. Only the owner can make public pages.
+
+When someone disconnects, or you remove them, their rides, stories and tags are deleted, and Strava is told. If they end the connection at Strava, their rides are deleted after two days. Your riders share your app's download limit, so a long history can take a few days.
+
+## Friends in photos
 
 Name people in Immich, and any ride with a photo of them is tagged by itself. Open a ride and choose **Edit friends** to add someone, remove someone, or say which name is you. A photo only counts if it was taken during the ride.
 
@@ -141,7 +160,7 @@ Tags stay in `shares/friends.json`. They aren't sent to Strava, and public pages
 
 ## Privacy
 
-Your routes can show where you live. Only the Immich user whose API key is in `users.json` can sign in, or whoever knows `DASHBOARD_PASSWORD` if you don't use Immich. If you put the dashboard on the internet, use https and a strong password. Never commit `users.json`, `state/` or `shares/`.
+Your routes can show where you live. Only the Immich user whose API key is in `users.json` and the friends you invite can sign in, or whoever knows `DASHBOARD_PASSWORD` if you don't use Immich. If you put the dashboard on the internet, use https and a strong password. Never commit `users.json`, `state/` or `shares/`.
 
 ## Credits
 

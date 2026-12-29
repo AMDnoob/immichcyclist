@@ -126,7 +126,7 @@ function heading() {
   const h = $("#title h2"), p = $("#title p"), f = $("#facts");
   f.replaceChildren();
   $("#make").hidden = !(ride ? ride.points.length > 1 || ride.line : where && where !== "Virtual rides" && visible().some(r => r.line) && !mate);
-  $("#share").hidden = !!ride || !!mate || !where || where === "Virtual rides";
+  $("#share").hidden = !!ride || !!mate || !where || where === "Virtual rides" || !me.owner;
   drawStory();
   if (!ride) {
     const v = visible();
@@ -524,13 +524,13 @@ function route() {
   if (m) openRide(+m[1], m[2] || null); else home();
 }
 
-function signIn() { if (along) along.close(); if (printPage) printPage.close(); if (sharePage) sharePage.close(); $("#app").hidden = true; $("#login").hidden = false; $("#login input").focus(); ways(); }
+function signIn() { if (optionsPage) optionsPage.close(); if (along) along.close(); if (printPage) printPage.close(); if (sharePage) sharePage.close(); $("#app").hidden = true; $("#connect").hidden = true; $("#login").hidden = false; $("#login input").focus(); ways(); }
 
 /* Single sign-on, when Immich is set up for it */
 const problems = {
   expired: "That sign-in took too long or started in another window. Try again.", canceled: "Sign-in was canceled.",
   refused: "Immich didn't accept that sign-in. Check its OAuth settings, and that the email matches your Immich account.",
-  other: "That account isn't the one these rides belong to.", empty: "Your rides aren't here yet. Run the dashboard setup again to fetch them from Strava.",
+  other: "That account can't use this dashboard. Ask its owner to invite you.", empty: "Your rides aren't here yet. Run the dashboard setup again to fetch them from Strava.",
   down: "Immich isn't answering. Check that it's running." };
 async function ways() {
   const said = new URLSearchParams(location.search).get("signin");
@@ -548,6 +548,19 @@ $("#sso").onclick = async () => {
   setTimeout(() => { b.disabled = false; }, 3000);
 };
 
+/* ---------- Strava, friends and copying photos ---------- */
+const post = (path, body = {}) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+const strava = async () => { location.href = (await post("/api/strava/start")).url; };
+const stravaSaid = { expired: "That took too long or started in another window. Try again.", canceled: "Strava wasn't connected.", scope: "Strava was connected without your activities. Try again, and leave the boxes about activities ticked.",
+  full: "Strava doesn't let more people connect to this dashboard yet. Ask its owner to raise the limit in their Strava API settings.", different: "That's a different Strava account from the one these rides came from.", refused: "Strava didn't accept that. Try again.", down: "The part that gets rides from Strava isn't running." };
+let optionsPage = null, me = { owner: true, connected: true };
+$("#settings").onclick = async () => {
+  try { optionsPage ||= await import("/settings.js?v=1"); } catch { return busy("Settings didn't load. Reload the page to try again."); }
+  optionsPage.open({ api, post, el, num, me, strava, immich, site: config.site, left: () => { location.href = "/"; } });
+};
+$("#strava").onclick = async () => { const b = $("#strava"); b.disabled = true; $("#connect-error").textContent = ""; try { await strava(); } catch (x) { $("#connect-error").textContent = x.message; b.disabled = false; } };
+$("#leave").onclick = () => $("#logout").click();
+
 /* ---------- new rides from Strava ---------- */
 let checking = false;
 async function newer() {                   // shows when Strava was last checked, and brings in rides that arrived since
@@ -555,7 +568,7 @@ async function newer() {                   // shows when Strava was last checked
   const s = await api("/api/sync").catch(() => null); if (!s) return null;
   const at = s.at && new Date(s.at * 1000), today = at && at.toDateString() === new Date().toDateString();
   $("#sync").hidden = !s.can && !s.at; $("#sync button").hidden = !s.can;
-  if (!checking) $("#sync span").textContent = s.problem ? s.problem : at ? "Strava checked " + (today ? "at " : at.toLocaleDateString([], { month: "short", day: "numeric" }) + " at ") + at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + "." : "Strava hasn't been checked yet.";
+  if (!checking) $("#sync span").textContent = s.problem ? s.problem : at ? "Strava checked " + (today ? "at " : at.toLocaleDateString([], { month: "short", day: "numeric" }) + " at ") + at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + "." + (s.left > 20 ? " Full routes for " + num(s.left) + " older rides are still coming." : "") : "Getting your rides from Strava. This can take a few minutes.";
   s.fresh = [];
   if (s.count !== rides.length || s.latest !== (rides[0] || {}).id) {
     const known = new Set(rides.map(r => r.id)), got = await api("/api/rides").catch(() => null); if (!got) return s;
@@ -565,7 +578,7 @@ async function newer() {                   // shows when Strava was last checked
 }
 const added = s => { const r = s.fresh[0], n = s.fresh.length; $("#sync span").replaceChildren(n === 1 ? "New ride: " : num(n) + " new rides. Latest: ", el("a", { href: "#ride/" + r.id, textContent: r.name }), "."); };
 $("#sync button").onclick = async () => {
-  if (checking) return; checking = true; const say = $("#sync span"), b = $("#sync button"); b.hidden = true; say.textContent = "Checking Strava…";
+  if (checking) return; checking = true;  const say = $("#sync span"), b = $("#sync button"); b.hidden = true; say.textContent = "Checking Strava…";
   let s = null;
   try {
     const before = (await api("/api/sync")).at || 0; await api("/api/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
@@ -577,14 +590,19 @@ $("#sync button").onclick = async () => {
   checking = false; b.hidden = false;
 };
 const glance = async () => { if (document.hidden || checking) return; const s = await newer(); if (s && s.fresh.length) added(s); };
-setInterval(glance, 5 * 60000); document.addEventListener("visibilitychange", glance);
+setInterval(glance, 5 * 60000); setInterval(() => { if (!rides.length && !$("#app").hidden) glance(); }, 8000); document.addEventListener("visibilitychange", glance);
 
 async function start() {
   try {
+    me = await api("/api/me"); const said = new URLSearchParams(location.search).get("strava");
+    if (said) history.replaceState(null, "", "/" + location.hash);
+    $("#login").hidden = true; $("#connect").hidden = me.connected;
+    if (!me.connected) { $("#app").hidden = true; $("#strava").hidden = !me.can; $("#connect-error").textContent = said ? stravaSaid[said] || stravaSaid.refused : me.can ? "" : "The owner of this dashboard still has to set up Strava."; return; }
+    if (said) setTimeout(() => { $("#sync").hidden = false; $("#sync span").textContent = stravaSaid[said] || stravaSaid.refused; }, 1500);
     $("#login").hidden = true; $("#app").hidden = false; map.invalidateSize({ animate: false });
     busy("Matching your photos to your rides");
     [rides, config] = await Promise.all([api("/api/rides"), api("/api/config")]); immich = config.immich; busy(); $("#notice").hidden = !config.notice; $("#notice").textContent = config.notice || ""; drawWhere(); $("#units").textContent = metric ? "Use miles" : "Use kilometers"; drawList(); route(); newer();
-  } catch (e) { if (e.message !== "signed out") busy(e.message); }
+  } catch (e) { if (e.message !== "signed out") { $("#app").hidden = false; busy(e.message); } }
 }
 
 $("#login form").addEventListener("submit", async e => {

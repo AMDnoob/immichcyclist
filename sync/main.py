@@ -7,7 +7,9 @@
                            for them in the dashboard. Adds locations to photos when there's
                            a new ride and every 6 hours (only once "apply" has been run).
                            Slowly downloads the full route and the stats (power, heart rate
-                           and so on) of every ride for the dashboard
+                           and so on) of every ride for the dashboard. Does the same for
+                           friends who connected their Strava in the dashboard, each in
+                           their own folder in state/riders
 
 Where a location comes from, in this order:
   strava  your position on the Strava ride at the moment the photo was taken
@@ -22,9 +24,9 @@ Optional settings go in state/settings.json:
 phones: your own phones, whose photos can place other photos taken around the same time.
 clocks: cameras whose clock was off: model, from, to, seconds to add.
 """
-import bisect, csv, glob, gzip, http.server, json, math, os, sys, threading, time
+import bisect, contextvars, csv, glob, gzip, hmac, http.server, json, math, os, re, secrets, shutil, sys, threading, time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import requests
 
 STATE = os.environ.get("STATE_DIR", "/state")
@@ -41,8 +43,19 @@ PHONE_BETWEEN_S = 3600   # or one before and one after within this time...
 PHONE_BETWEEN_KM = 0.5   # ...if you had stayed in one place
 
 
+base = contextvars.ContextVar("base", default=STATE)      # whose folder: yours, or a friend's
+tokens_lock = threading.Lock()
+
+
 def path(name):
-    return os.path.join(STATE, name)
+    return os.path.join(base.get(), name)
+
+
+def room(name):
+    """Makes the folder for a file. A friend who disconnected gets nothing written anymore."""
+    if base.get() != STATE and not os.path.exists(path("tokens.json")):
+        raise SystemExit("This rider disconnected.")
+    os.makedirs(os.path.dirname(path(name)), exist_ok=True)
 
 
 def load(name, default):
@@ -54,7 +67,8 @@ def load(name, default):
 
 
 def save(name, data):
-    os.makedirs(os.path.dirname(path(name)), exist_ok=True)
+    if name != "tokens.json":
+        room(name)
     tmp = path(name) + ".tmp"
     with open(tmp, "w") as f:
         json.dump(data, f)
@@ -72,16 +86,26 @@ def km(a, b):
     return 111.2 * math.hypot(a[0] - b[0], dlon * math.cos(p))
 
 
+class Refused(SystemExit):
+    """Strava no longer accepts the sign-in: it was withdrawn, or the password changed."""
+
+
 class Strava:
-    def __init__(self, cfg, i, user):
-        tokens = load("tokens.json", {})
-        r = requests.post(f"{STRAVA}/oauth/token", timeout=30, data={
-            "client_id": cfg["strava_client_id"], "client_secret": cfg["strava_client_secret"],
-            "refresh_token": tokens.get(str(i), user["strava_refresh_token"]), "grant_type": "refresh_token"})
-        if r.status_code != 200:
-            raise SystemExit(f"Strava refused the sign-in (error {r.status_code}). The saved Strava token needs renewing.")
-        tokens[str(i)] = r.json()["refresh_token"]      # Strava can replace this at any time
-        save("tokens.json", tokens)
+    def __init__(self, cfg, i, user, patient=True):
+        self.patient = patient                              # whether to wait when Strava's limit is reached
+        with tokens_lock:
+            tokens = load("tokens.json", {})
+            if base.get() != STATE and not tokens:
+                raise SystemExit("This rider disconnected.")
+            r = requests.post(f"{STRAVA}/oauth/token", timeout=30, data={
+                "client_id": cfg["strava_client_id"], "client_secret": cfg["strava_client_secret"],
+                "refresh_token": tokens.get(str(i), user["strava_refresh_token"]), "grant_type": "refresh_token"})
+            if r.status_code in (400, 401):
+                raise Refused("Strava needs you to connect again. Open Settings and choose Connect Strava.")
+            if r.status_code != 200:
+                raise SystemExit(f"Strava didn't answer as expected (error {r.status_code}). It'll try again by itself.")
+            tokens[str(i)] = r.json()["refresh_token"]      # Strava can replace this at any time
+            save("tokens.json", tokens)
         self.h = {"Authorization": "Bearer " + r.json()["access_token"]}
         self.used, self.cap = [0, 0], [100, 1000]
 
@@ -92,6 +116,8 @@ class Strava:
             self.cap = [int(x) for x in r.headers.get("X-ReadRateLimit-Limit", "100,1000").split(",")]
             if r.status_code != 429:
                 break
+            if not self.patient:
+                raise SystemExit("Strava's limit is reached for now. The rest comes by itself.")
             if self.used[1] >= self.cap[1]:
                 raise SystemExit("Strava's daily limit is reached. Run this again tomorrow; it continues where it stopped.")
             wait = 900 - time.time() % 900 + 5
@@ -163,7 +189,7 @@ STREAMS = {"v": "velocity_smooth", "w": "watts", "h": "heartrate", "c": "cadence
 
 
 def pack(name, data):
-    os.makedirs(os.path.dirname(path(name)), exist_ok=True)
+    room(name)
     tmp = path(name) + ".tmp"
     with gzip.open(tmp, "wt") as f:
         json.dump(data, f)
@@ -179,7 +205,7 @@ def load_track(id):
 
 
 def save_track(id, t):
-    os.makedirs(path("tracks"), exist_ok=True)
+    room("tracks/x")
     tmp = path(f"tracks/{id}.tmp")
     with gzip.open(tmp, "wt") as f:
         json.dump(t, f)
@@ -342,41 +368,173 @@ def note_for_dashboard(im, rides, everything):
                             "with_photos": [r["id"] for r in reversed(rides) if r["id"] in has]})
 
 
-def new_rides():
+def new_rides(friend=False):
     """Asks Strava for new and renamed rides. Returns the ids of the new ones, latest first."""
-    with open(USERS) as f:
-        cfg = json.load(f)
+    cfg = settings()
     before = set(load("activities-0.json", {}))
-    rides = Strava(cfg, 0, cfg["users"][0]).rides(0)
+    rides = Strava(cfg, 0, {"strava_refresh_token": ""} if friend else cfg["users"][0], patient=not friend).rides(0)
     return [str(r["id"]) for r in reversed(rides) if str(r["id"]) not in before]
 
 
 asked = threading.Event()
 
 
+RIDER = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def settings():
+    with open(USERS) as f:
+        return json.load(f)
+
+
+def join(rider, code):
+    """Finishes connecting Strava for a friend, or again for the owner. Returns a word for what went wrong, or None."""
+    cfg = settings()
+    r = requests.post(f"{STRAVA}/oauth/token", timeout=30, data={"client_id": cfg["strava_client_id"], "client_secret": cfg["strava_client_secret"], "code": code, "grant_type": "authorization_code"})
+    if r.status_code == 403:
+        return "full"
+    if r.status_code != 200:
+        return "refused"
+    d, h = r.json(), {"Authorization": "Bearer " + r.json()["access_token"]}
+    if rider == "owner":
+        known = load("activities-0.json", {})
+        if known:                                          # it has to be the same Strava account as before
+            last = max(known.values(), key=lambda a: a["start"])
+            if requests.get(f"{STRAVA}/api/v3/activities/{last['id']}", headers=h, timeout=30).status_code != 200:
+                return "different"
+        with tokens_lock:
+            tokens = load("tokens.json", {})
+            tokens["0"] = d["refresh_token"]
+            save("tokens.json", tokens)
+        asked.set()
+        return None
+    athlete = (d.get("athlete") or {}).get("id")
+    there = os.path.join(STATE, "riders", rider)
+    base.set(there)
+    with tokens_lock:
+        if load("tokens.json", {}).get("athlete") not in (None, athlete):
+            shutil.rmtree(there, ignore_errors=True)       # another Strava account: the old rides aren't theirs
+        os.makedirs(there, mode=0o700, exist_ok=True)
+        save("tokens.json", {"0": d["refresh_token"], "athlete": athlete})
+        save("dashboard.json", {"owner": rider, "clocks": [], "with_photos": []})
+    asked.set()
+    return None
+
+
+def leave(rider):
+    """Ends a friend's connection at Strava, and deletes everything that came from it."""
+    there = os.path.join(STATE, "riders", rider)
+    base.set(there)
+    if not os.path.exists(path("tokens.json")):
+        return
+    try:
+        st = Strava(settings(), 0, {"strava_refresh_token": ""}, patient=False)
+        requests.post(f"{STRAVA}/oauth/deauthorize", headers=st.h, timeout=30)
+    except (SystemExit, requests.RequestException, ValueError, KeyError):
+        pass                                               # already ended there, or Strava can't be reached: delete it here anyway
+    with tokens_lock:
+        for _ in range(3):
+            shutil.rmtree(there, ignore_errors=True)
+            if not os.path.exists(there):
+                break
+            time.sleep(1)
+
+
 class Ask(http.server.BaseHTTPRequestHandler):
-    """The dashboard's "Check now". Only containers in the same setup can reach it, and all it can do is start a check."""
-    timeout = 10
+    """What the dashboard can ask for: a check now, and connecting or disconnecting a friend.
+    Only containers in the same setup can reach it, and only the dashboard can read the key."""
+    timeout = 60
 
     def do_POST(self):
-        ok = self.path == "/check"
-        if ok:
-            asked.set()
-        self.send_response(204 if ok else 404)
+        code, out = 404, {}
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            want = json.loads(self.rfile.read(size) or b"{}") if 0 <= size < 5000 else {}
+            if not hmac.compare_digest(self.headers.get("X-Key", "").encode(), KEY[0].encode()):
+                code = 403
+            elif self.path == "/check":
+                asked.set()
+                code = 200
+            elif self.path == "/hold":                     # photos are being copied to Immich: no locations until their times are checked
+                if want["on"]:
+                    open(path("HOLD"), "w").close()
+                elif os.path.exists(path("HOLD")):
+                    os.remove(path("HOLD"))
+                    asked.set()
+                code = 200
+            elif self.path == "/join" and (want["rider"] == "owner" or RIDER.fullmatch(want["rider"])):
+                why = join(want["rider"], str(want["code"]))
+                code, out = (400, {"why": why}) if why else (200, {})
+            elif self.path == "/leave" and RIDER.fullmatch(want["rider"]):
+                leave(want["rider"])
+                code = 200
+        except (requests.RequestException, OSError) as e:
+            print("Problem:", type(e).__name__, flush=True)
+            code, out = 502, {"why": "down"}
+        except (ValueError, KeyError, TypeError):
+            code = 400
+        body = json.dumps(out).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *a):
         pass
 
 
+KEY = [""]
+
+
 def listen():
     try:
+        KEY[0] = secrets.token_urlsafe(32)
+        save("key.json", KEY[0])
+        os.chmod(path("key.json"), 0o600)
+        save("strava.json", {"client": str(settings()["strava_client_id"])})        # the app's public number, for the Connect button
         http.server.ThreadingHTTPServer(("", PORT), Ask).serve_forever()
-    except OSError as e:
-        print("Check now won't work:", e, flush=True)
+    except (OSError, ValueError, KeyError) as e:
+        print("Check now won't work:", type(e).__name__, e, flush=True)
 
 
-def fill_routes(only_photos=False, share=0.8, soon=()):
+turn = [0]
+
+
+def friends_rides():
+    """New rides, routes and stats for each friend. They share Strava's limit with you, so they get a smaller part of it."""
+    home = os.path.join(STATE, "riders")
+    try:
+        names = sorted(n for n in os.listdir(home) if RIDER.fullmatch(n) and os.path.exists(os.path.join(home, n, "tokens.json")))
+    except OSError:
+        return
+    turn[0] += 1
+    for name in names[turn[0] % len(names):] + names[:turn[0] % len(names)] if names else []:       # somebody else goes first each time
+        mark = base.set(os.path.join(home, name))
+        try:
+            status = load("status.json", {})
+            try:
+                fresh = new_rides(friend=True)
+                if fresh:
+                    save("status.json", {"at": time.time(), "new": fresh[:50], "problem": "", "left": len(fresh)})
+                left = fill_routes(share=0.6, soon=fresh, friend=True)
+                status = {"at": time.time(), "new": fresh[:50], "problem": "", "left": left}
+            except Refused as e:
+                since = status.get("refused") or time.time()
+                if time.time() - since > 48 * 3600:        # they ended it at Strava, so what came from there goes too
+                    leave(name)
+                    continue
+                status = {"at": time.time(), "new": [], "problem": str(e), "refused": since}
+            except SystemExit as e:
+                status = {"at": time.time(), "new": [], "problem": "", "left": status.get("left", 0), "note": str(e)}
+            save("status.json", status)
+        except (SystemExit, Exception) as e:
+            print("Problem with a friend's rides:", type(e).__name__, "- trying again later", flush=True)
+        finally:
+            base.reset(mark)
+
+
+def fill_routes(only_photos=False, share=0.8, soon=(), friend=False):
     """Downloads full routes and stats: rides with photos first, then the newest. Leaves part of Strava's limit unused."""
     with open(USERS) as f:
         cfg = json.load(f)
@@ -387,7 +545,7 @@ def fill_routes(only_photos=False, share=0.8, soon=()):
     extra = [k for k in order if k in known and any(known[k].get(x) for x in ("watts", "hr", "cad")) and not os.path.exists(path(f"stats/{k}.json.gz"))]
     if not todo and not extra:
         return 0
-    st, got, more = Strava(cfg, 0, cfg["users"][0]), 0, 0
+    st, got, more = Strava(cfg, 0, {"strava_refresh_token": ""} if friend else cfg["users"][0], patient=not friend), 0, 0
     full = lambda: st.used[0] >= st.cap[0] * share or st.used[1] >= st.cap[1] * share
     for k in todo:
         if full():
@@ -504,7 +662,7 @@ if __name__ == "__main__":
         last = 0
         while True:
             asked.clear()
-            fresh, problem = [], ""
+            fresh, problem, left = [], "", 0
             try:
                 ready = approved or os.path.exists(path("APPROVED"))
                 if os.path.exists(path("dashboard.json")):
@@ -513,7 +671,7 @@ if __name__ == "__main__":
                         print(f"New from Strava: {len(fresh)}", flush=True)
                         fill_routes(soon=fresh)
                         save("status.json", {"at": time.time(), "new": fresh, "problem": ""})    # show them before the photos are done
-                if ready and (fresh or time.time() - last > EVERY):
+                if ready and not os.path.exists(path("HOLD")) and (fresh or time.time() - last > EVERY):
                     last = time.time()
                     run(True)
             except (SystemExit, Exception) as e:
@@ -521,10 +679,11 @@ if __name__ == "__main__":
                 problem = str(e) if isinstance(e, SystemExit) else "Strava or Immich didn't answer. It'll try again by itself."
             if not problem and os.path.exists(path("dashboard.json")):
                 try:                       # older rides' routes and stats, when Strava's limit leaves room
-                    fill_routes()
+                    left = fill_routes()
                 except (SystemExit, Exception) as e:
                     print("Problem:", e, "- trying again later", flush=True)
-            save("status.json", {"at": time.time(), "new": fresh, "problem": problem})
+            save("status.json", {"at": time.time(), "new": fresh, "problem": problem, "left": left})
+            friends_rides()
             asked.wait(SOON)
     elif mode == "prepare":
         prepare()

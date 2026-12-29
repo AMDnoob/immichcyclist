@@ -4,7 +4,7 @@ services:
   sync:
     build: ./sync
     environment:
-      - IMMICH_URL=${IMMICH_URL}
+      - IMMICH_URL=${IMMICH_URL:-}
     volumes:
       - ./users.json:/config/users.json:ro
       - ./state:/state
@@ -15,10 +15,11 @@ services:
   dashboard:
     build: ./dashboard
     environment:
-      - IMMICH_URL=${IMMICH_URL}
+      - IMMICH_URL=${IMMICH_URL:-}
       - IMMICH_PUBLIC_URL=${IMMICH_PUBLIC_URL:-}
       - DASHBOARD_PUBLIC_URL=${DASHBOARD_PUBLIC_URL:-}
       - SYNC_URL=http://sync:3035
+      - HOME_ZONE=${HOME_ZONE:-}
       - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-}
       - PRINTER_BED=${PRINTER_BED:-256x256}
     ports:

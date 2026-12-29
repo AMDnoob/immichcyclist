@@ -2,7 +2,9 @@
 
 apple_read.py makes the list. This keeps it up to date, finds the picture and video files,
 and leaves out photos that are in Immich too."""
-import bisect, io, json, os, re, subprocess, sys, threading, time
+import bisect, collections, io, json, os, re, subprocess, sys, threading, time
+from datetime import datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from PIL import Image, ImageOps
 try:
     import pillow_heif
@@ -10,24 +12,28 @@ try:
 except ImportError:
     pass
 
-LIBRARY = os.environ.get("APPLE_PHOTOS_DIR", "/apple")
+LIBRARY = os.environ.get("APPLE_PHOTOS_DIR", "/apple")                        # empty: not used at all
 KEEP = os.path.join(os.environ.get("CACHE_DIR", "/cache"), "apple")
 LIST = os.path.join(KEEP, "list.json")
 RAW = {".orf", ".arw", ".cr2", ".cr3", ".nef", ".raf", ".dng", ".rw2"}
 AGAIN = 30 * 60                     # look for new photos at most this often
 SPACE = 1500 * 1024 * 1024          # for finished pictures
+try:
+    HOME_ZONE = ZoneInfo(os.environ.get("HOME_ZONE", ""))                       # where the Mac is, like America/New_York
+except (ZoneInfoNotFoundError, ValueError, OSError):
+    HOME_ZONE = None
 lock, making, filming = threading.Lock(), threading.Lock(), threading.Lock()
 state = {"photos": [], "ids": {}, "read": 0, "seen": None, "problem": ""}
 folders = {}                        # folder: (when it was read, {photo: [endings]})
 
 
 def here():
-    return os.path.isfile(os.path.join(LIBRARY, "database", "Photos.sqlite"))
+    return bool(LIBRARY) and os.path.isfile(os.path.join(LIBRARY, "database", "Photos.sqlite"))
 
 
 def used():
     """Whether this dashboard is set up for Apple Photos, even if the drive is away right now."""
-    return here() or os.path.exists(LIST)
+    return bool(LIBRARY) and (here() or os.path.exists(LIST))
 
 
 def changed():
@@ -49,7 +55,8 @@ def take_in():
     for p in d["photos"]:
         base, ext = os.path.splitext(p["name"])
         out.append({"id": p["id"], "when": p["when"], "lat": p["lat"], "lon": p["lon"], "video": p["video"], "edited": p["edited"], "base": base.lower(), "raw": ext.lower() in RAW,
-                    "camera": p["camera"].strip(), "people": [" ".join(n.split())[:60] for n in p["people"]], "w": p["w"], "h": p["h"], "size": p["size"], "from": "apple"})
+                    "camera": p["camera"].strip(), "people": [" ".join(n.split())[:60] for n in p["people"]], "w": p["w"], "h": p["h"], "size": p["size"], "from": "apple",
+                    "name": p["name"], "zone": p.get("zone", 0), "favorite": p.get("favorite", False)})
     with lock:
         state.update(photos=out, ids={p["id"]: p for p in out}, read=d["made"])
 
@@ -114,6 +121,59 @@ def same(a, b):
     if a["base"] == b["base"] and (size or apart < 1.5 or a["camera"] and a["camera"] == b["camera"].strip()):
         return True
     return size and apart < 1.0 and not (CAMERA.fullmatch(a["base"]) and CAMERA.fullmatch(b["base"]))
+
+
+# ---------- cameras without GPS ----------
+def home(when):
+    return datetime.fromtimestamp(when, HOME_ZONE).utcoffset().total_seconds()
+
+
+def on_time(own, immich, rides):
+    """Corrects photos from cameras that don't know their time zone. Apple Photos takes their time as the Mac's own,
+    so photos from abroad end up hours off. rides: [(start, end)], in order. Returns a list with changed copies.
+
+    First choice: the shift that most photos of that camera from those days need to match the same photos in Immich.
+    Otherwise: the time zone your phone was in, but only if that puts more of those days' photos on rides."""
+    lost = [p for p in own if p["lat"] is None and p["camera"] and not p["zone"]]
+    if not lost:
+        return own
+    starts, names = [r[0] for r in rides], {}
+    for q in immich:
+        names.setdefault((q["base"], q["camera"].strip()), []).append(q)
+    known, shift = {}, {}
+    for p in lost:
+        twins = [q for q in names.get((p["base"], p["camera"]), []) if abs(q["when"] - p["when"]) < 14.1 * 3600]
+        if twins:
+            q = min(twins, key=lambda q: abs(q["size"] - p["size"]))
+            shift[p["id"]] = q["when"] - p["when"]
+            known.setdefault(p["camera"], []).append((p["when"], shift[p["id"]]))
+    for v in known.values():
+        v.sort()
+    phones = sorted((p["when"], p["zone"]) for p in own if p["lat"] is not None and p["zone"] and not p["video"])
+    times, maybe = [p[0] for p in phones], collections.defaultdict(list)
+    for p in lost:
+        if p["id"] in shift:
+            continue
+        near = known.get(p["camera"], [])
+        close = near[bisect.bisect_left(near, (p["when"] - 2 * 86400,)):bisect.bisect_right(near, (p["when"] + 2 * 86400,))]
+        if close:                                                              # most of them agree; a few pairs are never the same photo
+            shift[p["id"]] = 60 * collections.Counter(round(n[1] / 60) for n in close).most_common(1)[0][0]
+        elif HOME_ZONE and phones:
+            wall = p["when"] + home(p["when"])                                 # what the camera's clock said
+            some = phones[bisect.bisect_left(times, wall - 26 * 3600):bisect.bisect_right(times, wall + 24 * 3600)]
+            best = min(some, key=lambda n: abs(n[0] + n[1] - wall), default=None)
+            if best and abs(best[0] + best[1] - wall) < 12 * 3600:
+                s = wall - best[1] - p["when"]
+                if s:
+                    maybe[(p["camera"], s, int(p["when"] // (14 * 86400)))].append(p)
+
+    def riding(when):
+        k = bisect.bisect_right(starts, when)
+        return any(when <= r[1] for r in rides[max(0, k - 4):k])
+    for (_, s, _), group in maybe.items():
+        if sum(riding(p["when"] + s) for p in group) > sum(riding(p["when"]) for p in group):
+            shift.update({p["id"]: s for p in group})
+    return [dict(p, when=p["when"] + shift[p["id"]], zone=(home(p["when"]) if HOME_ZONE else 0) - shift[p["id"]], moved=True) if abs(shift.get(p["id"], 0)) > 60 else p for p in own]
 
 
 def merge(immich, own):
