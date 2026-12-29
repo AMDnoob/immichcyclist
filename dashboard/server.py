@@ -728,7 +728,7 @@ def build_print(token, want, source, page=None):
             raise prints.PrintError("There are no routes to print here.")
         outline = near = None
         if want.get("area") == "whole":
-            outline = prints.main_land([rings for name, _, rings in detailed if name == where], tracks)
+            outline = prints.main_land([rings for name, _, rings in detailed if name == where], tracks, bool(want.get("every")))
         else:
             tracks = prints.busiest(tracks)
         spots = []
@@ -747,7 +747,7 @@ def build_print(token, want, source, page=None):
                     spots.append((p["lat"], p["lon"]))
         lats, lons = [p[0] for t in tracks for p in t], [p[1] for t in tracks for p in t]
         near = close_to(lats, lons)
-        scene = prints.Scene(tracks, spots, long, width, depth, hill, base, outline, near, extra=extra, source=source)
+        scene = prints.Scene(tracks, spots, long, width, depth, hill, base, outline, near, extra=extra, source=source, rim=number("rim", 0, 60, 8) if outline and want.get("every") else None)
         shown = {id(t) for t in tracks}
         routes = [(k, t) for k, t in routes if id(t) in shown]
     elif kind == "test":

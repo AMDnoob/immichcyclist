@@ -34,6 +34,10 @@ export function open(what, helpers) {
 
   const form = el("form", {});
   form.append(el("div", { className: "row" }, el("h2", { textContent: "Make a 3D print" }), el("button", { type: "button", className: "link", textContent: "Close", onclick: close })));
+  // An empty box means "work it out": the preview fills in what that comes to
+  const size = (name, text, min, max, value, hint = "") => el("label", { className: "mm" }, el("span", { textContent: text }),
+    el("span", {}, el("input", { type: "number", name, min, max, step: "any", inputMode: "decimal", value: value ?? "", placeholder: hint }), " mm"));
+  const group = (className, ...parts) => el("div", { className }, ...parts);
   if (subject.kind === "ride") {
     const f = el("fieldset", {}, el("legend", { textContent: "What to print" }));
     if (land) f.append(pick("style", "land", "The landscape, with the route on it", true));
@@ -41,16 +45,15 @@ export function open(what, helpers) {
     form.append(f);
   } else {
     form.append(el("fieldset", {}, el("legend", { textContent: "What to print" }),
-      pick("area", "whole", "The whole country", true), pick("area", "rides", "Just the area with the most rides", false)));
+      pick("area", "whole", "The whole country", true),
+      group("whole", el("label", { className: "pick" }, el("input", { type: "checkbox", name: "every", checked: true }), "Leave no part out, and keep some water around it"), size("rim", "Water around it, at least", 0, 60, 8),
+        el("p", { className: "small", textContent: "Takes in small islands near the coast too, and keeps every tile they need. Less water can mean fewer tiles. Far-off territories are left out." })),
+      pick("area", "rides", "Just the area with the most rides", false)));
   }
   form.append(el("label", {}, el("span", { className: "name", textContent: "Title" }), el("input", { type: "text", name: "title", maxLength: 90, value: subject.kind === "ride" ? r.name : subject.country })));
   form.append(el("label", {}, el("span", { className: "name", textContent: "Line below it" }), el("input", { type: "text", name: "detail", maxLength: 90,
     value: subject.kind === "ride" ? [r.local ? day(r.local, { month: "long", day: "numeric", year: "numeric" }) : "", far(r.dist), r.climb ? high(r.climb) : ""].filter(Boolean).join("   ") : num(subject.rides.length) + (subject.rides.length === 1 ? " ride" : " rides") + "   " + (tools.metric ? num(total / 1000) + " km" : num(total / 1609.344) + " mi") })));
   const saved = (k, v) => { try { return localStorage.getItem(k) || v; } catch { return v; } };
-  // An empty box means "work it out": the preview fills in what that comes to
-  const size = (name, text, min, max, value, hint = "") => el("label", { className: "mm" }, el("span", { textContent: text }),
-    el("span", {}, el("input", { type: "number", name, min, max, step: "any", inputMode: "decimal", value: value ?? "", placeholder: hint }), " mm"));
-  const group = (className, ...parts) => el("div", { className }, ...parts);
   form.append(el("fieldset", { className: "map" }, el("legend", { textContent: "Layout" }),
     pick("layout", "one", "One piece", true), pick("layout", "hex", "Hexagon tiles", false), pick("layout", "square", "Square tiles", false),
     group("tiles", size("tile", "Tile width, flat to flat", 40, 400, 100),
@@ -182,6 +185,7 @@ function show() {
   f.querySelector(".tiles .mm span").textContent = f.elements.layout.value === "square" ? "Tile width, at most" : "Tile width, flat to flat";
   const e = f.elements, glued = e.color.value === "glue", s = f.querySelector("#smooth"); if (s) s.hidden = !glued;
   for (const x of f.querySelectorAll(".glued")) x.hidden = flat || !glued;
+  const whole = f.querySelector(".whole"); if (whole) { whole.hidden = e.area.value !== "whole"; e.rim.closest("label").hidden = !e.every.checked; }
   f.querySelector(".steep").hidden = e.route.value !== "steep";
   f.querySelector("div.qr").hidden = !e.qr.checked;
   const kind = e.frames.value; f.querySelector(".pictures").hidden = kind === "none";
@@ -199,7 +203,7 @@ function show() {
 
 function choices(form_) {
   const f = box.querySelector("form"), v = Object.fromEntries(new FormData(f)), flat = v.style === "profile";
-  return { kind: subject.kind, id: subject.ride && subject.ride.id, country: subject.country, show: subject.show, style: v.style, area: v.area,
+  return { kind: subject.kind, id: subject.ride && subject.ride.id, country: subject.country, show: subject.show, style: v.style, area: v.area, every: !!v.every, rim: v.rim,
     title: v.title, detail: v.detail, photos: !!v.photos, form: form_, layout: v.layout, tile: v.tile, keys: !!v.keys, long: v.long,
     width: flat ? v.pwidth : v.width, depth: v.depth, hill: v.hill, base: v.base, height: v.height, thick: v.thick, bedx: v.bedx, bedy: v.bedy,
     color: v.color, smooth: !!v.smooth, route: v.route, limit: v.limit, water: !!v.water, flags: !!v.flags, qr: !!v.qr && (form_ !== "preview" || /^https?:\/\/\S{3,}$/.test(v.address)), address: v.address, metric: tools.metric,

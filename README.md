@@ -82,6 +82,8 @@ Open a ride, or pick a country, and choose **Make a 3D print**. The 3MF file kee
 
 **Lakes, rivers and flags.** Lakes are flat pieces that sit level with the shore, and rivers are grooves. Small flags stand in holes beside the route, with the name and height of each pass you rode over. Maps wider than 600 km show only the world's larger lakes and rivers, and no passes.
 
+**The whole country.** With **Leave no part out, and keep some water around it** ticked, the map takes in the small islands near the coast, keeps at least the strip of water you ask for (8 mm to start with), and keeps every tile that has land or that strip on it. If square tiles would then lack only a corner or two, those are filled in with water. Territories far from the coast stay out, and so do islands too small to print. Untick it to save filament: tiles with hardly any land are then left out.
+
 **Picture frames.** Up to 12 small frames stand on the map where the photos were taken. Pick the photos yourself, or keep the suggested ones. They come in two kinds:
 
 - *Printed in four tones:* the photo itself, in four filaments. You'll see shapes and shadows rather than fine detail, so photos with one clear subject work best.

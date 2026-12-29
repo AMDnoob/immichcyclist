@@ -46,3 +46,5 @@
 #print select[name=facing] { display: block; width: 100%; margin-top: 6px; padding: 9px 8px; border: 1.5px solid var(--line); border-radius: 4px; background: var(--white); font: inherit; font-size: 15px; color: inherit; }
 #print .pictures { display: grid; gap: 12px; }
 #print .pictures[hidden] { display: none; }
+#print .whole { margin: 0 0 8px 27px; }
+#print .whole[hidden] { display: none; }

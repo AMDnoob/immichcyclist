@@ -303,8 +303,9 @@ def rasterize(polygons, proj, x0, y0, step, shape):
     return np.asarray(im).astype(bool)
 
 
-def main_land(polygons, tracks):
-    """The part of a country worth printing: the land you rode on and what lies close to it, not far-off territories."""
+def main_land(polygons, tracks, every=False):
+    """The part of a country worth printing: the land you rode on and what lies close to it, not far-off territories.
+    every: the small islands near it too."""
     boxes = [(min(p[0] for p in r[0]), min(p[1] for p in r[0]), max(p[0] for p in r[0]), max(p[1] for p in r[0])) for r in polygons]
     area = [(b[2] - b[0]) * (b[3] - b[1]) for b in boxes]
     mids = [t[len(t) // 2] for t in tracks]
@@ -313,7 +314,7 @@ def main_land(polygons, tracks):
         chosen = {int(np.argmax(area))}
     biggest = max(area[i] for i in chosen)
     thin = [np.array(r[0])[::max(1, len(r[0]) // 400)] for r in polygons]
-    grew = True
+    small, grew = set(), True
     while grew:
         grew = False
         for i, b in enumerate(boxes):
@@ -328,7 +329,13 @@ def main_land(polygons, tracks):
                     chosen.add(i)
                     grew = True
                     break
-    return [polygons[i] for i in chosen]
+    if every:                                                                  # one step out from the rest, so tiny islands don't lead on to far ones
+        for i in set(range(len(polygons))) - chosen:
+            b = boxes[i]
+            if area[i] >= biggest * .00003 and any(max(b[0] - boxes[k][2], boxes[k][0] - b[2], b[1] - boxes[k][3], boxes[k][1] - b[3]) < .8 and
+                                                  min(np.hypot(thin[k][:, 0] - x, thin[k][:, 1] - y).min() for x, y in thin[i]) < .8 for k in list(chosen)):
+                small.add(i)
+    return [polygons[i] for i in sorted(chosen | small)]
 
 
 def busiest(tracks):
@@ -342,8 +349,9 @@ def busiest(tracks):
 class Scene:
     """A piece of the world laid out in millimeters, ready to be cut into prints."""
 
-    def __init__(self, tracks, spots, long, width=None, depth=None, hill=None, base=BASE, outline=None, world=(), pad=None, extra=(0, 0), source=0):
-        """long, width, depth: finished size in mm. extra: how much of that the frame and title take up."""
+    def __init__(self, tracks, spots, long, width=None, depth=None, hill=None, base=BASE, outline=None, world=(), pad=None, extra=(0, 0), source=0, rim=None):
+        """long, width, depth: finished size in mm. extra: how much of that the frame and title take up.
+        rim: for a country, mm of water to keep around all of its land, with no part of it left out."""
         if not tracks:
             raise PrintError("There are no routes to print here yet.")
         self.source, self.gap = source, GAP
@@ -357,6 +365,12 @@ class Scene:
         x, y = self.proj.to_xy(every[:, 0], every[:, 1])
         w, h = max(np.ptp(x), 400), max(np.ptp(y), 400)
         edge = max(w, h) * (pad if pad is not None else .05 if outline else .1)
+        self.rim = rim if outline else None
+        if self.rim is not None:                                               # the strip is measured on the print, so work back from its size
+            room = [((width or long - extra[0]) - 2 * rim) / w if width or not depth else 9, ((depth or long - extra[1]) - 2 * rim) / h if depth or not width else 9]
+            if min(room) <= 0:
+                raise PrintError("There's more water than map. Make the map bigger or the strip of water smaller.")
+            edge = rim / min(room)
         w, h = w + 2 * edge, h + 2 * edge
         if width and depth:                                                    # exact size: show more land on the short side
             self.scale = min(width / w, depth / h)
@@ -367,6 +381,13 @@ class Scene:
             self.W, self.D = w * self.scale, h * self.scale
         self.x0, self.y0 = (x.min() + x.max() - self.W / self.scale) / 2, (y.min() + y.max() - self.D / self.scale) / 2
         self.outline, self.world, self.base = outline, world, base
+        if self.rim is not None:                                               # islands that would come out as specks can't be printed
+            rings_ = [self.mm([(lat, lon) for lon, lat in rings[0]]).tolist() for rings in outline]
+            shapes = [(m3.CrossSection([q if area(q) > 0 else q[::-1]]), rings) for q, rings in zip(rings_, outline)]
+            most = max(s.area() for s, _ in shapes)
+            shapes = [(s, rings) for s, rings in shapes if s.area() > min(2, most)]
+            self.outline = [rings for _, rings in shapes]
+            self.shore = m3.CrossSection.batch_boolean([s for s, _ in shapes], m3.OpType.Add).simplify(.1).offset(max(self.rim, .1), m3.JoinType.Round)
         self.route, self.paths = [self.mm(t) for t in tracks], {}
         self.spots = self.mm(spots) if len(spots) else np.zeros((0, 2))
         big = max(self.W, self.D)
@@ -1041,7 +1062,8 @@ KEY = [(-4.6, -7.5), (4.6, -7.5), (2.4, 0), (4.6, 7.5), (-4.6, 7.5), (-2.4, 0)] 
 def layout(scene, shape, tile):
     if shape == "square":
         return arrange(scene, shape, tile, 0, 0)
-    tries = [arrange(scene, shape, tile, a, b) for b in (0, .5) for a in (0, .25)]      # start the grid where it takes the fewest tiles
+    ways = ((0, .25, .5, .75), (0, .25, .5, .75)) if scene.rim is not None else ((0, .25), (0, .5))
+    tries = [arrange(scene, shape, tile, a, b) for b in ways[1] for a in ways[0]]      # start the grid where it takes the fewest tiles
     return min((t for t in tries if t[0]), key=lambda t: len(t[0]), default=tries[0])
 
 
@@ -1071,10 +1093,16 @@ def arrange(scene, shape, tile, dx, dy):
     cx, cy = np.meshgrid((np.arange(nx) + .5) * cell, (np.arange(ny) + .5) * cell)
     whole, keep = abs(area(next(iter(spots.values()))[0])) / cell ** 2, {}
     for k, (pts, mid) in spots.items():
+        if scene.rim is not None:                                              # everything on the land or in its strip of water
+            if (scene.shore ^ m3.CrossSection([pts])).area() > .5 or within(pts, trail[:, 0], trail[:, 1]).any():
+                keep[k] = (pts, mid)
+            continue
         inside = within(pts, cx, cy)
         share = (inside & land).sum() / whole if scene.outline else inside.sum() / whole
         if share > (.03 if scene.outline else .3 if shape != "square" else 0) or within(pts, trail[:, 0], trail[:, 1]).any():
             keep[k] = (pts, mid)
+    if scene.rim is not None and shape == "square" and len(keep) >= .8 * len(spots):      # a rectangle that lacks only a corner or two looks broken
+        keep = spots
     order = sorted(keep, key=lambda k: (-k[0], k[1]))                          # numbered like reading a page, from the back left
     number = {k: n for n, k in enumerate(order)}
     for k in order:
