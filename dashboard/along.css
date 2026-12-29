@@ -6,6 +6,7 @@
 #along :focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
 #along-map { position: absolute; inset: 0; background: linear-gradient(#4f8dc4, #a9cbe2 32%, #dbe7ee 48%); }
 #along-map.none { background: linear-gradient(#6ea3d0, #dbe7ee 55%, #5f7a63 56%, #31485a); }
+#along-map canvas { filter: brightness(1.45); }   /* the satellite pictures are dark */
 #along .shade { position: absolute; inset: auto 0 0 0; height: 240px; background: linear-gradient(transparent, rgb(12 33 54 / .85)); pointer-events: none; }
 #along .shut { position: absolute; top: 16px; right: 16px; }
 #along .acts { display: flex; flex-wrap: wrap; gap: 8px; }

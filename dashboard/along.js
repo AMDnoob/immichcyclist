@@ -77,10 +77,10 @@ export async function open(ride, tools) {
         ground: { type: "raster", tiles: ["https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2024_3857/default/g/{z}/{y}/{x}.jpg"], tileSize: 256, maxzoom: 14 },
         heights: { type: "raster-dem", tiles: ["https://tiles.mapterhorn.com/{z}/{x}/{y}.webp"], tileSize: 512, maxzoom: 12, encoding: "terrarium" },
         way: { type: "geojson", data: shape(end) }, done: { type: "geojson", data: shape(0) } },
-      layers: [{ id: "back", type: "background", paint: { "background-color": "#31485a" } }, { id: "ground", type: "raster", source: "ground", paint: { "raster-saturation": .12, "raster-contrast": .06 } },
+      layers: [{ id: "back", type: "background", paint: { "background-color": "#31485a" } }, { id: "ground", type: "raster", source: "ground", paint: { "raster-brightness-min": .06, "raster-saturation": .15 } },
         { id: "way-edge", type: "line", source: "way", layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#14304a", "line-width": 7, "line-opacity": .55 } },
         { id: "way", type: "line", source: "way", layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#ffffff", "line-width": 3.5, "line-opacity": .9 } },
-        { id: "done", type: "line", source: "done", layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#d6006c", "line-width": 5 } }],
+        { id: "done", type: "line", source: "done", layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#a80055", "line-width": 5 } }],
       terrain: { source: "heights", exaggeration: 1.2 },
       sky: { "sky-color": "#6ea3d0", "horizon-color": "#dbe7ee", "fog-color": "#dbe7ee", "sky-horizon-blend": .7, "horizon-fog-blend": .6, "fog-ground-blend": .75 } } });
     map.on("error", () => {});                                                  // a missing tile is no reason to stop
