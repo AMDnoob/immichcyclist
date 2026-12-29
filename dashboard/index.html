@@ -172,6 +172,9 @@ button { cursor: pointer; }
 #play { border: 1.5px solid var(--ink); background: none; border-radius: 4px; padding: 4px 14px; font-weight: 650; white-space: nowrap; }
 #play:hover { background: var(--mist); }
 #fly { border: 1.5px solid var(--route); background: var(--route); color: var(--white); border-radius: 4px; padding: 4px 16px; font-weight: 700; white-space: nowrap; }
+#sync { padding: 10px 18px 0; border-top: 1px solid var(--line); font-size: 14px; line-height: 1.4; }
+#sync a { color: inherit; }
+#sync + footer { border: 0; }
 #notice { padding: 10px 16px; font-size: 14px; line-height: 1.4; background: var(--mist); }
 #fly:hover { background: #a8005a; border-color: #a8005a; }
 #plot { position: relative; height: 212px; touch-action: pan-y; cursor: crosshair; }
@@ -252,6 +255,7 @@ button { cursor: pointer; }
     </header>
     <p id="notice" role="status" hidden></p>
     <ul id="rides"></ul>
+    <p id="sync" hidden><span role="status"></span> <button class="link">Check now</button></p>
     <footer><button class="link" id="group"></button><button class="link" id="units"></button><button class="link" id="logout">Sign out</button></footer>
   </nav>
   <main id="main">
@@ -273,6 +277,6 @@ button { cursor: pointer; }
 </div>
 
 <script src="/leaflet/leaflet.js"></script>
-<script src="/app.js?v=17"></script>
+<script src="/app.js?v=18"></script>
 </body>
 </html>

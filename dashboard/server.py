@@ -15,6 +15,7 @@ import apple, friends, landmarks, prints, shares, stories
 
 IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").strip().rstrip("/")
 IMMICH = IMMICH and IMMICH + "/api"                                       # empty when only Apple Photos is used
+SYNC = os.environ.get("SYNC_URL", "").rstrip("/")                         # the container that gets rides from Strava
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "") if not IMMICH else ""  # for signing in without Immich
 STATE = os.environ.get("STATE_DIR", "/state")
 WEB = os.environ.get("WEB_DIR", "/web")
@@ -1059,6 +1060,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.make_shared(m[1], bool(m[2]), body)
         if self.path == "/api/share":
             return self.share(body)
+        if self.path == "/api/sync":
+            return self.sync(True)
         if self.path == "/api/words":
             return self.words(body)
         if self.path == "/api/friends":
@@ -1208,6 +1211,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(chunk)
                 left -= len(chunk)
 
+    def sync(self, ask):
+        """When Strava was last checked, and whether there's a newer ride. ask: starts a check first."""
+        if ask:
+            if not SYNC or "application/json" not in self.headers.get("Content-Type", ""):
+                return self.send({"error": "not found"}, 404)
+            try:
+                if not allowed(self.token()):
+                    return self.send({"error": "sign in"}, 401)
+                requests.post(SYNC + "/check", timeout=10).raise_for_status()
+            except requests.RequestException:
+                return self.send({"error": "The part that gets rides from Strava isn't running."}, 502)
+        s, rides = load("status.json", {}), rides_sorted()
+        self.send({"can": bool(SYNC), "at": s.get("at"), "problem": s.get("problem", ""), "now": time.time(), "count": len(rides), "latest": rides[-1]["id"] if rides else None})
+
     def words(self, body):
         """Saves a story for a ride, or a caption for a photo."""
         try:
@@ -1321,6 +1338,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/config":
                 printer = prints.settings(os.path.join(STATE, "printer.3mf"))
                 return self.send({"immich": PUBLIC_IMMICH, "bed": printer[2] if printer else BED, "project": bool(printer), "site": PUBLIC_SITE, "notice": apple.state["problem"]})
+            if path == "/api/sync":
+                return self.sync(False)
             if path == "/api/rides":
                 return self.send(ride_list(token))
             if path == "/api/friends":

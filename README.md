@@ -8,6 +8,7 @@ A dashboard that pulls your rides from Strava and shows them on a map with the m
 - **Ride statistics.** Speed, power, heart rate, cadence and temperature, whatever your ride has on Strava. Each gets its own chart under the profile, colors the route on the map, and shows its averages and highs. With a power meter you also get your best 5 seconds to 1 hour. Only you see these: they're never on public pages.
 - **All your rides on one map**, with search and grouping by year or country.
 - **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Terrain comes in four colors, with the route, lakes, pass flags, small picture frames and a title plaque to glue in. Downloads are 3MF files with the colors set, or one-color STL files.
+- **New rides by themselves.** Strava is checked every 15 minutes, and you can choose **Check now**. If Strava needs you to connect again, the dashboard says so.
 - **Friends.** Rides are tagged with the people Immich recognizes in their photos. Add or remove friends yourself, and filter rides by who was there.
 - **Public country pages.** Share a country's rides with a link. Other riders can download routes as GPX, take just a part, or plan a new route on the roads you've ridden.
 - **Locations for camera photos.** Photos without GPS get one from your position on the ride at that moment. Photos that already have a location are never changed.
@@ -58,7 +59,7 @@ docker compose run --rm sync preview
 docker compose run --rm sync apply
 ```
 
-`preview` changes nothing and writes `state/report.csv`. After `apply`, new photos are checked every 6 hours, and each change is logged in `state/changes.csv`. There's no undo, so look at the preview first.
+`preview` changes nothing and writes `state/report.csv`. After `apply`, new photos are checked every 6 hours and after each new ride, and each change is logged in `state/changes.csv`. There's no undo, so look at the preview first.
 
 For rides that aren't on Strava, put `.gpx` files in `state/gpx`. To correct a camera clock or use your phone's photos as a source of locations, see the notes at the top of `sync/main.py`.
 

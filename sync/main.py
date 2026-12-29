@@ -3,10 +3,11 @@
   python main.py preview   look only: writes report.csv and changes nothing
   python main.py apply     add the locations (only after a preview)
   python main.py prepare   get ride details, routes and stats for the ride dashboard
-  python main.py serve     keep running: checks for new photos and rides every 6 hours
-                           (only once "apply" has been run), and slowly downloads the
-                           full route and the stats (power, heart rate and so on) of
-                           every ride for the dashboard
+  python main.py serve     keep running: gets new rides every 15 minutes, or when you ask
+                           for them in the dashboard. Adds locations to photos when there's
+                           a new ride and every 6 hours (only once "apply" has been run).
+                           Slowly downloads the full route and the stats (power, heart rate
+                           and so on) of every ride for the dashboard
 
 Where a location comes from, in this order:
   strava  your position on the Strava ride at the moment the photo was taken
@@ -21,7 +22,7 @@ Optional settings go in state/settings.json:
 phones: your own phones, whose photos can place other photos taken around the same time.
 clocks: cameras whose clock was off: model, from, to, seconds to add.
 """
-import bisect, csv, glob, gzip, json, math, os, sys, time
+import bisect, csv, glob, gzip, http.server, json, math, os, sys, threading, time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 import requests
@@ -29,7 +30,9 @@ import requests
 STATE = os.environ.get("STATE_DIR", "/state")
 USERS = os.environ.get("USERS_FILE", "/config/users.json")
 STRAVA = os.environ.get("STRAVA_URL", "https://www.strava.com")
-EVERY = 6 * 3600
+EVERY = 6 * 3600     # photos
+SOON = 930           # rides. Strava counts requests in 15-minute blocks
+PORT = int(os.environ.get("SYNC_PORT", "3035"))
 MAX_GAP_S = 600      # skip a photo if the GPS recording has a longer hole around it...
 MAX_GAP_KM = 0.5     # ...unless you had barely moved in between
 VERSION = 2
@@ -339,12 +342,46 @@ def note_for_dashboard(im, rides, everything):
                             "with_photos": [r["id"] for r in reversed(rides) if r["id"] in has]})
 
 
-def fill_routes(only_photos=False, share=0.8):
+def new_rides():
+    """Asks Strava for new and renamed rides. Returns the ids of the new ones, latest first."""
+    with open(USERS) as f:
+        cfg = json.load(f)
+    before = set(load("activities-0.json", {}))
+    rides = Strava(cfg, 0, cfg["users"][0]).rides(0)
+    return [str(r["id"]) for r in reversed(rides) if str(r["id"]) not in before]
+
+
+asked = threading.Event()
+
+
+class Ask(http.server.BaseHTTPRequestHandler):
+    """The dashboard's "Check now". Only containers in the same setup can reach it, and all it can do is start a check."""
+    timeout = 10
+
+    def do_POST(self):
+        ok = self.path == "/check"
+        if ok:
+            asked.set()
+        self.send_response(204 if ok else 404)
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+def listen():
+    try:
+        http.server.ThreadingHTTPServer(("", PORT), Ask).serve_forever()
+    except OSError as e:
+        print("Check now won't work:", e, flush=True)
+
+
+def fill_routes(only_photos=False, share=0.8, soon=()):
     """Downloads full routes and stats: rides with photos first, then the newest. Leaves part of Strava's limit unused."""
     with open(USERS) as f:
         cfg = json.load(f)
     known = load("activities-0.json", {})
-    first = [str(i) for i in load("dashboard.json", {}).get("with_photos", [])]
+    first = list(dict.fromkeys([*soon, *(str(i) for i in load("dashboard.json", {}).get("with_photos", []))]))
     order = first + ([] if only_photos else sorted((k for k in known if k not in set(first)), key=lambda k: -known[k]["start"]))
     todo = [k for k in order if k in known and not os.path.exists(path(f"tracks/{k}.json.gz"))]
     extra = [k for k in order if k in known and any(known[k].get(x) for x in ("watts", "hr", "cad")) and not os.path.exists(path(f"stats/{k}.json.gz"))]
@@ -463,17 +500,32 @@ if __name__ == "__main__":
         except (OSError, ValueError, KeyError):
             approved = False
         print("Waiting for approval." if not approved and not os.path.exists(path("APPROVED")) else "Started.", flush=True)
+        threading.Thread(target=listen, daemon=True).start()
         last = 0
         while True:
+            asked.clear()
+            fresh, problem = [], ""
             try:
-                if (approved or os.path.exists(path("APPROVED"))) and time.time() - last > EVERY:
+                ready = approved or os.path.exists(path("APPROVED"))
+                if os.path.exists(path("dashboard.json")):
+                    fresh = new_rides()
+                    if fresh:
+                        print(f"New from Strava: {len(fresh)}", flush=True)
+                        fill_routes(soon=fresh)
+                        save("status.json", {"at": time.time(), "new": fresh, "problem": ""})    # show them before the photos are done
+                if ready and (fresh or time.time() - last > EVERY):
                     last = time.time()
                     run(True)
-                if os.path.exists(path("dashboard.json")):
-                    fill_routes()
             except (SystemExit, Exception) as e:
                 print("Problem:", e, "- trying again later", flush=True)
-            time.sleep(930)       # Strava counts requests in 15-minute blocks
+                problem = str(e) if isinstance(e, SystemExit) else "Strava or Immich didn't answer. It'll try again by itself."
+            if not problem and os.path.exists(path("dashboard.json")):
+                try:                       # older rides' routes and stats, when Strava's limit leaves room
+                    fill_routes()
+                except (SystemExit, Exception) as e:
+                    print("Problem:", e, "- trying again later", flush=True)
+            save("status.json", {"at": time.time(), "new": fresh, "problem": problem})
+            asked.wait(SOON)
     elif mode == "prepare":
         prepare()
     elif mode == "apply":

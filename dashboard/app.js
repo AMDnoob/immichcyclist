@@ -548,11 +548,42 @@ $("#sso").onclick = async () => {
   setTimeout(() => { b.disabled = false; }, 3000);
 };
 
+/* ---------- new rides from Strava ---------- */
+let checking = false;
+async function newer() {                   // shows when Strava was last checked, and brings in rides that arrived since
+  if ($("#app").hidden) return null;
+  const s = await api("/api/sync").catch(() => null); if (!s) return null;
+  const at = s.at && new Date(s.at * 1000), today = at && at.toDateString() === new Date().toDateString();
+  $("#sync").hidden = !s.can && !s.at; $("#sync button").hidden = !s.can;
+  if (!checking) $("#sync span").textContent = s.problem ? s.problem : at ? "Strava checked " + (today ? "at " : at.toLocaleDateString([], { month: "short", day: "numeric" }) + " at ") + at.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + "." : "Strava hasn't been checked yet.";
+  s.fresh = [];
+  if (s.count !== rides.length || s.latest !== (rides[0] || {}).id) {
+    const known = new Set(rides.map(r => r.id)), got = await api("/api/rides").catch(() => null); if (!got) return s;
+    rides = got; s.fresh = got.filter(r => !known.has(r.id)); drawWhere(); drawList(); if (!ride && !location.hash) home();
+  }
+  return s;
+}
+const added = s => { const r = s.fresh[0], n = s.fresh.length; $("#sync span").replaceChildren(n === 1 ? "New ride: " : num(n) + " new rides. Latest: ", el("a", { href: "#ride/" + r.id, textContent: r.name }), "."); };
+$("#sync button").onclick = async () => {
+  if (checking) return; checking = true; const say = $("#sync span"), b = $("#sync button"); b.hidden = true; say.textContent = "Checking Strava…";
+  let s = null;
+  try {
+    const before = (await api("/api/sync")).at || 0; await api("/api/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    for (let k = 0; k < 45; k++) { await new Promise(r => setTimeout(r, 2000)); s = await newer(); if (s && s.at > before) break; }
+    checking = false;
+    if (!s || s.at <= before) say.textContent = "Still checking. New rides will show up here by themselves.";
+    else if (s.fresh.length) added(s); else if (s.problem) say.textContent = s.problem; else say.textContent = "No new rides on Strava.";
+  } catch (x) { if (x.message !== "signed out") say.textContent = x.message; }
+  checking = false; b.hidden = false;
+};
+const glance = async () => { if (document.hidden || checking) return; const s = await newer(); if (s && s.fresh.length) added(s); };
+setInterval(glance, 5 * 60000); document.addEventListener("visibilitychange", glance);
+
 async function start() {
   try {
     $("#login").hidden = true; $("#app").hidden = false; map.invalidateSize({ animate: false });
     busy("Matching your photos to your rides");
-    [rides, config] = await Promise.all([api("/api/rides"), api("/api/config")]); immich = config.immich; busy(); $("#notice").hidden = !config.notice; $("#notice").textContent = config.notice || ""; drawWhere(); $("#units").textContent = metric ? "Use miles" : "Use kilometers"; drawList(); route();
+    [rides, config] = await Promise.all([api("/api/rides"), api("/api/config")]); immich = config.immich; busy(); $("#notice").hidden = !config.notice; $("#notice").textContent = config.notice || ""; drawWhere(); $("#units").textContent = metric ? "Use miles" : "Use kilometers"; drawList(); route(); newer();
   } catch (e) { if (e.message !== "signed out") busy(e.message); }
 }
 
