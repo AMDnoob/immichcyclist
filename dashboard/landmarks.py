@@ -1,4 +1,4 @@
-"""Lakes, rivers and passes for prints.
+"""Lakes, rivers and passes for prints, and the names of places for Ride along.
 
 Maps up to 600 km across use OpenStreetMap through the free Overpass service: one question per map, kept for 90 days.
 Larger maps use Natural Earth, which has the world's big lakes and rivers and is built in."""
@@ -16,13 +16,21 @@ big, asked = {}, []
 
 
 def ask(box, close):
-    """box: (south, west, north, east) in degrees. Answers are kept on disk, so making a print again asks nothing."""
-    b = ",".join(f"{v:.3f}" for v in (math.floor(box[0] * 50) / 50, math.floor(box[1] * 50) / 50, math.ceil(box[2] * 50) / 50, math.ceil(box[3] * 50) / 50))
+    """box: (south, west, north, east) in degrees. Answers are kept on disk, so asking again asks nothing."""
     known = "" if close else '["wikidata"]'
-    q = (f'[out:json][timeout:50][maxsize:268435456][bbox:{b}];'
+    q = (head(box) +
          f'(way["natural"="water"]["name"]{known}["water"!~"^(river|stream|canal|ditch|pond)$"];relation["natural"="water"]["name"]{known}["water"!~"^(river|stream|canal)$"];);out geom qt;'
          + ('way["waterway"="river"];out geom qt;' if close else 'relation["waterway"="river"]["wikidata"];out geom qt;') +
          '(node["mountain_pass"="yes"]["name"];node["natural"="saddle"]["name"];);out qt;')
+    return answer(q)
+
+
+def head(box):
+    b = ",".join(f"{v:.3f}" for v in (math.floor(box[0] * 50) / 50, math.floor(box[1] * 50) / 50, math.ceil(box[2] * 50) / 50, math.ceil(box[3] * 50) / 50))
+    return f"[out:json][timeout:50][maxsize:268435456][bbox:{b}];"
+
+
+def answer(q):
     path = os.path.join(CACHE, "osm-" + hashlib.sha256(q.encode()).hexdigest()[:24] + ".json")
     try:
         if time.time() - os.stat(path).st_mtime < KEEP:
@@ -107,3 +115,66 @@ def world(box):
     for name, g in big["rivers"]:
         rivers += [(name, r) for r in map(flip, g["coordinates"] if g["type"] == "MultiLineString" else [g["coordinates"]]) if len(r) > 1 and touches(r)]
     return {"lakes": lakes, "rivers": rivers, "passes": []}
+
+
+# ---------- names along a ride ----------
+# kind: (weight, how far from the road it can be, and how far apart names of this sort stay), in meters
+SORTS = {"city": (5, 9000, 9000), "town": (4, 5000, 5000), "suburb": (2, 1500, 5000), "village": (2, 1800, 5000), "pass": (6, 500, 800), "peak": (3, 7000, 9000)}
+
+
+def along(pieces, most=45):
+    """Towns, passes and mountains near a ride: [[name, kind, lat, lon, meters along, meters away, height or None]], in the order you meet them.
+    pieces: arrays of (lat, lon, altitude, ...). Only the box around them is asked for. Without an answer there are no names, and that's fine."""
+    import numpy as np
+    pieces = [np.asarray(p, float) for p in pieces if len(p) > 1]
+    if not pieces:
+        return []
+    low, high = np.min([p[:, :2].min(0) for p in pieces], 0), np.max([p[:, :2].max(0) for p in pieces], 0)
+    mid = math.cos(math.radians((low[0] + high[0]) / 2))
+    span = max((high[0] - low[0]) * 111, (high[1] - low[1]) * 111 * mid)
+    if span > WIDE:
+        return []
+    close, out = span <= CLOSE, .05
+    box = (low[0] - out, low[1] - out / mid, high[0] + out, high[1] + out / mid)
+    q = (head(box) + f'(node["place"~"^(city|town{"|village|suburb" if close else ""})$"]["name"];node["mountain_pass"="yes"]["name"];'
+         + ('node["natural"="saddle"]["name"];node["natural"="peak"]["name"]["ele"];' if close else "") + ");out qt 9000;")
+    try:
+        found = answer(q)["elements"]
+    except (requests.RequestException, ValueError, KeyError, OSError):
+        return []
+    P, D, before = [], [], 0.0
+    flat = lambda a: np.stack([a[:, 1] * 111320 * mid, a[:, 0] * 110574], 1)
+    for p in pieces:
+        xy = flat(p)
+        d = np.r_[0, np.cumsum(np.hypot(*np.diff(xy, axis=0).T))]
+        even = np.linspace(0, d[-1], max(2, int(d[-1] // 80) + 1))
+        P.append(np.stack([np.interp(even, d, xy[:, k]) for k in (0, 1)], 1)); D.append(before + even)
+        before += d[-1]
+    P, D = np.concatenate(P), np.concatenate(D)
+    top = max((float(np.nanmax(p[:, 2])) for p in pieces if p.shape[1] > 2 and not np.isnan(p[:, 2]).all()), default=0)
+    some = []
+    for e in found:
+        t = e.get("tags", {})
+        name = " ".join(str(t.get("name:en") or t.get("name") or "").split())[:60]
+        if e.get("type") != "node" or not name:
+            continue
+        kind = t["place"] if t.get("place") in SORTS else "peak" if t.get("natural") == "peak" else "pass"
+        try:
+            ele = float(str(t.get("ele", "")).replace("m", "").replace(",", "").strip())
+        except ValueError:
+            ele = None
+        if kind == "peak" and (ele is None or ele < top * .6 or ele < 150):
+            continue
+        weight, reach, _ = SORTS[kind]
+        far = np.hypot(*(P - flat(np.array([[e["lat"], e["lon"]]]))).T)
+        k = int(far.argmin())
+        if far[k] <= reach:
+            some.append((weight + (min(ele / 4000, 1) if kind == "peak" else 0) - far[k] / reach, name, kind, e["lat"], e["lon"], D[k], far[k], ele))
+    some.sort(key=lambda x: -x[0])
+    kept, spread = [], before / 30
+    for x in some:
+        apart = min(SORTS[x[2]][2], max(spread, 600))
+        same = [y for y in kept if y[1] == x[1] or (y[2] in ("peak", "pass")) == (x[2] in ("peak", "pass"))]
+        if len(kept) < most and all(abs(y[5] - x[5]) > apart and y[1] != x[1] for y in same):
+            kept.append(x)
+    return [[x[1], x[2], round(x[3], 5), round(x[4], 5), round(float(x[5])), round(float(x[6])), None if x[7] is None else round(x[7])] for x in sorted(kept, key=lambda x: x[5])]

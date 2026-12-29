@@ -348,7 +348,7 @@ class Scene:
             raise PrintError("There are no routes to print here yet.")
         self.source, self.gap = source, GAP
         self.days, self.steep, self.lakes, self.rivers, self.flags, self.wants = [], [], [], [], [], []
-        self.pictures, self.frames, self.frame = [], [], (30, "print")                                    # pictures: [(place on the map, key, image)]
+        self.pictures, self.frames, self.frame, self.facing = [], [], (30, "print"), "up"                  # pictures: [(place on the map, key, image)]. facing: "up" stands on a table, "out" is for a wall
         width, depth = width and width - extra[0], depth and depth - extra[1]
         every = np.array([(lat, lon) for rings in outline for lon, lat in rings[0]] if outline else [p[:2] for t in tracks for p in t])
         lon0 = np.median(every[:, 1])
@@ -555,6 +555,8 @@ class Scene:
         """Finds room for picture frames, as close as possible to where each photo was taken and standing behind the route."""
         if not self.pictures:
             return
+        if self.facing == "out":
+            return self.hang_out(regions, w)
         whole = self.trace(self.route, False).offset(self.gap + .3, m3.JoinType.Round)
         regions = [g.offset(-1.4, m3.JoinType.Miter) for g in regions]
         for at, key, image in self.pictures:
@@ -571,6 +573,37 @@ class Scene:
                     break
             if best:
                 self.frames.append({"at": best, "foot": (4, 2.4), "clear": self.clearance(best, w / 2 + 2, w / 2 + 2), "key": key, "image": image, "number": len(self.frames) + 1})
+
+    def hang_out(self, regions, w):
+        """The same for a map on a wall: pictures lie level above the land, facing out, just north of where each photo was taken."""
+        whole = self.trace(self.route, False).offset(self.gap + .3, m3.JoinType.Round)
+        regions, rims = [g.offset(-1.4, m3.JoinType.Miter) for g in regions], 5
+        flags = [(f["at"][0] - 3, f["at"][1] - 4, f["at"][0] + 44, f["at"][1] + 4) for f in self.flags]
+        for at, key, image in self.pictures:
+            W, H, best = w + rims, w * (.75 if image.width >= image.height else 1.25) + rims, None
+            for beyond in (0, 40):                                             # inside the map if there's room, or else over its edge
+                for far in (4, 7, 10, 14, 19, 25, 32):
+                    for a in (90, 75, 105, 55, 125, 270, 30, 150, 285, 255, 0, 180):
+                        c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
+                        out = min(W / 2 / max(abs(c), 1e-6), H / 2 / max(abs(s), 1e-6)) + far      # clear of the spot itself
+                        x, y = at[0] + out * c, at[1] + out * s
+                        if not (W / 2 - beyond < x < self.W - W / 2 + beyond and H / 2 - beyond < y < self.D - H / 2 + beyond):
+                            continue
+                        foot = m3.CrossSection.square((7.4, 7.4), True).translate((x, y))
+                        if any((foot ^ g).area() > 54.7 for g in regions) and (foot ^ whole).is_empty() and all((foot ^ q).is_empty() for q, _ in self.lakes) \
+                                and all(abs(f["at"][0] - x) > (f["wide"][0] + W) / 2 + 2 or abs(f["at"][1] - y) > (f["wide"][1] + H) / 2 + 2 for f in self.frames) \
+                                and all(x + W / 2 < q[0] or x - W / 2 > q[2] or y + H / 2 < q[1] or y - H / 2 > q[3] for q in flags):
+                            best = x, y
+                            break
+                    if best:
+                        break
+                if best:
+                    break
+            if best:
+                gx, gy = np.meshgrid(np.linspace(best[0] - W / 2 - 1, best[0] + W / 2 + 1, 40), np.linspace(best[1] - H / 2 - 1, best[1] + H / 2 + 1, 40))
+                inside = (gx > 0) & (gx < self.W) & (gy > 0) & (gy < self.D)
+                over = float(np.max(self.rise(self.altitude(np.stack([gx[inside], gy[inside]], 1))))) - float(self.rise(self.altitude(best))[0])
+                self.frames.append({"at": best, "foot": (6, 6), "wide": (W, H), "clear": max(0, over) + .07 * self.hill + 2, "key": key, "image": image, "number": len(self.frames) + 1})
 
     def coast(self, land, x0, y0, cell):
         """The edge of the land as a smooth line instead of steps along the grid. land: cells, with a few to spare all round."""
@@ -645,6 +678,9 @@ class Scene:
                         coast = coast + foot.offset(1.4, m3.JoinType.Round)
                 f["low"] = max(self.base, high - 7)
                 f["deep"] = high - f["low"]
+                if "wide" in f:                                                # clear of the land and route as they're really printed
+                    (l, r), (b, t) = ([min(max(round((f["at"][k] + e * (f["wide"][k] / 2 + 1) - at[k + 1]) / cell), 0), n) for e in (-1, 1)] for k, n in ((0, nx), (1, ny)))
+                    f["clear"] = max(f["clear"], float(top[b:t + 1, l:r + 1].max()) - high + RAISE + 2)
                 slots.append(m3.Manifold.extrude(foot, 1000).translate((0, 0, f["low"])))
         body = solid(untangle(land), self.base, top, *at)
         if body is None:
@@ -778,6 +814,8 @@ def frames(scene, at, w, style, fine):
     """Small picture frames on a leg. They print lying flat, then stand in holes where the photos were taken.
     style "print": the picture itself, in four filaments. style "paper": a tray for a paper photo, with its number underneath."""
     out, rim = [], 2.0
+    if scene.facing == "out":
+        return frames_out(scene, at, w, style, fine)
     for f in scene.frames:
         if "low" not in f:
             continue
@@ -803,6 +841,42 @@ def frames(scene, at, w, style, fine):
         place = (at[0] + f["at"][0], at[1] + f["at"][1] + 1.2)
         f["picture"] = {"key": f["key"], "at": [round(place[0] + inside[0], 2), round(place[1] - (.8 if style == "paper" else 2.0), 2), round(f["low"] + inside[1], 2)], "size": [round(W - 2 * rim, 2), round(H - 2 * rim, 2)], "number": f["number"]}
         out.append({"name": f"Picture frame {f['number']}", "glue": True, "stand": True, "at": place, "lift": f["low"], "parts": [p for p in parts if p[2] is not None]})
+    return out
+
+
+def frames_out(scene, at, w, style, fine):
+    """The same pictures for a map on a wall. Each is a level plate on a separate leg, so both print flat and without supports.
+    The leg's number is on its side, and the plate's is on its back."""
+    out, rim, floor, socket = [], 2.0, 2.8, 1.8
+    box = lambda x, y, z, a, b, c: m3.Manifold.cube((a, b, c)).translate((x, y, z))
+    for f in scene.frames:
+        if "low" not in f:
+            continue
+        im = f["image"]
+        h = round(w * (.75 if im.width >= im.height else 1.25), 1)
+        room = .3 if style == "paper" else 0
+        a, b = w + 2 * room, h + 2 * room
+        W, H, leg = a + 2 * rim, b + 2 * rim, f["deep"] + f["clear"] + socket
+        number = lettering(str(f["number"]), min(8, h * .3), w, 800)
+        body = box(0, 0, 0, W, H, floor + (1.2 if style == "paper" else .8)) - box(rim, rim, floor, a, b, 5)
+        body = body - box(W / 2 - 3 - scene.gap, H / 2 - 3 - scene.gap, -1, 6 + 2 * scene.gap, 6 + 2 * scene.gap, 1 + socket)
+        body = body - m3.Manifold.extrude(number[0].mirror((1, 0)).translate((W * .25 + number[1] / 2, H / 2 - min(8, h * .3) / 2)), 1.4).translate((0, 0, -1))
+        if style == "paper":
+            body = body - m3.Manifold.extrude(number[0].translate(((W - number[1]) / 2, H * .3)), 2).translate((0, 0, floor - .4))
+            parts, slot = [("Picture frames", 6, as_mesh(body))], 6
+        else:
+            colors = [m3.Manifold.extrude(q, .4).translate((rim, rim, floor)) if not q.is_empty() else None for q in tones(im, w, h, fine)]
+            if colors[0]:
+                body = body + colors[0]
+            parts, slot = [("Frames and darkest tone", 14, as_mesh(body, 0))] + [(name, 15 + k, as_mesh(c, 0)) for k, (name, c) in enumerate(zip(("Dark tone", "Light tone", "Lightest tone"), colors[1:])) if c], 14
+        x, y, lift = at[0] + f["at"][0] - W / 2, at[1] + f["at"][1] - H / 2, f["low"] + leg - socket
+        f["picture"] = {"key": f["key"], "at": [round(x + rim, 2), round(y + rim, 2), round(lift + floor, 2)], "size": [round(a, 2), round(b, 2)], "number": f["number"], "flat": True}
+        out.append({"name": f"Picture frame {f['number']}", "glue": True, "at": (x, y), "lift": lift, "parts": [p for p in parts if p[2] is not None]})
+        post = box(-3, 0, 0, 6, leg, 6)
+        small = lettering(str(f["number"]), 3.6, 5.2, 800)
+        if leg > 6 and small:
+            post = post - m3.Manifold.extrude(small[0].translate((-small[1] / 2, leg / 2 - 1.8)), 1).translate((0, 0, 5.6))
+        out.append({"name": f"Leg for picture {f['number']}", "glue": True, "stand": True, "at": (at[0] + f["at"][0], at[1] + f["at"][1] + 3), "lift": f["low"], "parts": [(parts[0][0], slot, as_mesh(post))]})
     return out
 
 

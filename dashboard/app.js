@@ -461,10 +461,10 @@ function drawStory(writing) {
 let along = null;
 $("#fly").onclick = async () => {
   stop(); closePhoto();
-  try { along ||= await import("/along.js?v=2"); } catch { return busy("Ride along didn't load. Reload the page to try again."); }
+  try { along ||= await import("/along.js?v=3"); } catch { return busy("Ride along didn't load. Reload the page to try again."); }
   const r = ride, P = r.points.map(p => [p[2], p[3], p[1], p[0], 0]), stat = d => r.points.length > 1 ? valuesAt(d, ["speed", "power", "heart", "temp"]).join(", ") : "";
   along.open({ name: r.name, story: r.story, points: P, shots: r.photos.filter(p => p.d != null).map(p => ({ id: p.id, src: "/api/photo/" + p.id + "/preview", small: thumb(p), film: p.video ? "/api/photo/" + p.id + "/video" : null, d: p.d, lat: p.lat, lon: p.lon, caption: p.caption, facts: [clock(p.s), far(p.d) + " in"].join(", ") })) },
-    { el, far, high, say: stat });
+    { el, far, high, say: stat, places: api("/api/rides/" + r.id + "/places").catch(() => []) });
 };
 
 function closePhoto(refit = true) {
@@ -506,7 +506,7 @@ let printPage = null, config = {};
 async function openPrint() {
   stop();
   const subject = ride ? { kind: "ride", ride } : { kind: "country", country: where, rides: visible(), show };
-  try { printPage ||= await import("/print.js?v=10"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
+  try { printPage ||= await import("/print.js?v=11"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
   printPage.open(subject, { el, num, far, high, day, metric, config, the, picture: (id, small) => "/api/photo/" + id + "/" + (small ? "thumbnail" : "preview"), country: ride && (rides.find(r => r.id === ride.id) || {}).country });
 }
 $("#make").onclick = openPrint;
@@ -514,7 +514,7 @@ $("#make").onclick = openPrint;
 /* So is the window for sharing a country. */
 let sharePage = null;
 $("#share").onclick = async () => {
-  try { sharePage ||= await import("/sharing.js?v=7"); } catch { return busy("The sharing window didn't load. Reload the page to try again."); }
+  try { sharePage ||= await import("/sharing.js?v=8"); } catch { return busy("The sharing window didn't load. Reload the page to try again."); }
   sharePage.open(where, { api, el, num, far, day, the, site: config.site });
 };
 
@@ -524,7 +524,7 @@ function route() {
   if (m) openRide(+m[1], m[2] || null); else home();
 }
 
-function signIn() { if (optionsPage) optionsPage.close(); if (along) along.close(); if (printPage) printPage.close(); if (sharePage) sharePage.close(); $("#app").hidden = true; $("#connect").hidden = true; $("#login").hidden = false; $("#login input").focus(); ways(); }
+function signIn() { if (optionsPage) optionsPage.close(); if (commentsPage) commentsPage.close(); written = null; $("#talk").hidden = $("#comments").hidden = true; if (along) along.close(); if (printPage) printPage.close(); if (sharePage) sharePage.close(); $("#app").hidden = true; $("#connect").hidden = true; $("#login").hidden = false; $("#login input").focus(); ways(); }
 
 /* Single sign-on, when Immich is set up for it */
 const problems = {
@@ -589,7 +589,18 @@ $("#sync button").onclick = async () => {
   } catch (x) { if (x.message !== "signed out") say.textContent = x.message; }
   checking = false; b.hidden = false;
 };
-const glance = async () => { if (document.hidden || checking) return; const s = await newer(); if (s && s.fresh.length) added(s); };
+/* ---------- comments on shared pages ---------- */
+let commentsPage = null, written = null;
+function counted(state) {
+  written = state; const n = state.waiting;
+  $("#comments").hidden = !state.pages.length; $("#talk").hidden = !n; $("#talk button").textContent = n === 1 ? "1 new comment to read" : num(n) + " new comments to read";
+}
+async function newComments() { if (!me.owner || $("#app").hidden) return; try { counted(await api("/api/comments")); } catch {} }
+$("#comments").onclick = $("#talk button").onclick = async () => {
+  try { commentsPage ||= await import("/comments.js?v=1"); } catch { return busy("Comments didn't load. Reload the page to try again."); }
+  await newComments(); commentsPage.open(written || { waiting: 0, pages: [] }, { el, num, post, the, changed: counted });
+};
+const glance = async () => { if (document.hidden || checking) return; const s = await newer(); if (s && s.fresh.length) added(s); newComments(); };
 setInterval(glance, 5 * 60000); setInterval(() => { if (!rides.length && !$("#app").hidden) glance(); }, 8000); document.addEventListener("visibilitychange", glance);
 
 async function start() {
@@ -601,7 +612,7 @@ async function start() {
     if (said) setTimeout(() => { $("#sync").hidden = false; $("#sync span").textContent = stravaSaid[said] || stravaSaid.refused; }, 1500);
     $("#login").hidden = true; $("#app").hidden = false; map.invalidateSize({ animate: false });
     busy("Matching your photos to your rides");
-    [rides, config] = await Promise.all([api("/api/rides"), api("/api/config")]); immich = config.immich; busy(); $("#notice").hidden = !config.notice; $("#notice").textContent = config.notice || ""; drawWhere(); $("#units").textContent = metric ? "Use miles" : "Use kilometers"; drawList(); route(); newer();
+    [rides, config] = await Promise.all([api("/api/rides"), api("/api/config")]); immich = config.immich; busy(); $("#notice").hidden = !config.notice; $("#notice").textContent = config.notice || ""; drawWhere(); $("#units").textContent = metric ? "Use miles" : "Use kilometers"; drawList(); route(); newer(); newComments();
   } catch (e) { if (e.message !== "signed out") { $("#app").hidden = false; busy(e.message); } }
 }
 

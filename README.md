@@ -2,10 +2,10 @@
 
 A dashboard that pulls your rides from Strava and shows them on a map with the matching photos from [Immich](https://immich.app), Apple Photos on a Mac, or both.
 
-- **Ride along.** Fly over the real landscape along your route, in 3D, stopping at your photos and clips on the way. Visitors to your public pages can do it too, one day after another.
+- **Ride along.** Fly over the real landscape along your route, in 3D, stopping at your photos and clips on the way. Place names, a small map and a compass show where you are. Visitors to your public pages can do it too, one day after another.
 - **Your words.** Write a story for each ride, and captions for photos.
 - **Stage profiles.** Each ride gets an elevation profile with your photos pinned where you took them. Move along it to follow the ride, or play the photos in order.
-- **Ride statistics.** Speed, power, heart rate, cadence and temperature, whatever your ride has on Strava. Each gets its own chart under the profile, colors the route on the map, and shows its averages and highs. With a power meter you also get your best 5 seconds to 1 hour. Only you see these: they're never on public pages.
+- **Ride statistics.** Speed, power, heart rate, cadence and temperature, whatever your ride has on Strava. Each gets its own chart under the profile, colors the route on the map, and shows its averages and highs. With a power meter you also get your best 5 seconds to 1 hour. You can show them on public pages too, worked out from your own ride files.
 - **All your rides on one map**, with search and grouping by year or country.
 - **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Terrain comes in four colors, with the route, lakes, pass flags, small picture frames and a title plaque to glue in. Downloads are 3MF files with the colors set, or one-color STL files.
 - **New rides by themselves.** Strava is checked every 15 minutes, and you can choose **Check now**. If Strava needs you to connect again, the dashboard says so.
@@ -87,6 +87,8 @@ Open a ride, or pick a country, and choose **Make a 3D print**. The 3MF file kee
 - *Printed in four tones:* the photo itself, in four filaments. You'll see shapes and shadows rather than fine detail, so photos with one clear subject work best.
 - *Frames for paper photos:* empty frames, plus a PDF with your photos at the right size to print, cut out and glue in. Print it at 100%. The number in each frame matches the PDF.
 
+For a map on a wall, choose **Hang on a wall: pictures face out**. Each picture then lies level above the land on a short leg, right side up with north at the top. Glue the leg into its hole, then the picture with the same number onto the leg. Both print flat, without supports. It's chosen for you when you add screw slots or magnet holes. Flags on passes still stand up from the map, so you may want to turn those off.
+
 **QR code tag.** A small tag that opens a web address. It fills in the country's public page if you've shared one. Print it light with dark squares, or phones may not read it.
 
 **Mounting.** Holes underneath for magnets of the size you enter, or slots that slide down onto screws with heads up to 8.5 mm wide and shafts up to 4 mm. Both make the plate thicker where they need to.
@@ -118,13 +120,17 @@ Nothing is public until you publish. What a page leaves out:
 
 - The area around each ride's start and finish, at least 500 meters unless you change it.
 - At least 1 kilometer around any place where your rides start or finish five times or more, on every ride. The hidden circles are off-center, so they don't point at your door.
-- Dates, times, speeds, heart rate and Strava links.
+- The dates and times of your rides, and Strava links.
 - Photos and video clips, unless you choose them. They're saved as new files without the date, place or camera details of the originals, and any taken in the hidden areas are left out. The map does show where along the route each one was taken.
 - Rides that aren't public on Strava, unless you tick them yourself.
 
 Visitors can also make 3D prints of the rides, unless you untick it. Those prints use only what's on the page, never your printer's settings or the hidden parts. Your computer makes them one at a time, with a limit for each visitor.
 
 Clips are cut to one minute and made smaller, up to 150 on a page. Untick **Keep the sound in clips** if people say things that shouldn't be public. The page also shows heights, and the temperature if your ride files have it.
+
+**Statistics.** Speed and riding time, power, heart rate and cadence are on the page if your ride files have them. Untick any you'd rather keep to yourself. They're worked out from the files you downloaded, never from Strava's API, and only for the parts of a ride that aren't hidden. They can differ a little from Strava's numbers.
+
+**Comments.** Visitors can write about the whole page, a ride or a photo. Nobody sees a comment until you approve it: your dashboard tells you when there are new ones, and there you can approve, answer or delete them. Visitors only give a name, and their address isn't stored. Each can send six comments an hour, and a page stops taking them when too many are waiting. Untick **Let visitors write comments** to leave them out. They're kept in `shares/comments.json`, and stay when you update the page or share the country again.
 
 Check the preview anyway. A place you started from fewer than five times is only hidden on the rides that started or finished there. Set `DASHBOARD_PUBLIC_URL` in `.env` to your dashboard's web address, so the links you copy work for other people.
 
@@ -135,6 +141,8 @@ The route planner joins rides wherever they come within about 18 meters, so it c
 ## Ride along, stories and captions
 
 **Ride along** is on every ride page, and on public pages. Everything with a caption gets a stop, then clips and photos spread along the way, up to about 22. Click the profile to jump, or use the arrow keys and the space bar.
+
+It opens with the whole ride seen from above. After that, a small map with north at the top follows you, and a compass turns with the view. Press the small map to come closer or to see the whole ride again. You can look from behind the rider, from higher up, or straight down. Names of towns, passes and mountains come from OpenStreetMap, through the same Overpass service as the lakes on 3D prints, so it sees roughly which area you ask for. Without an answer, there are just no names.
 
 Choose **Write about this day** on a ride to add its story, and **Add a caption** under a photo. Only you see them until you share the ride: then its story, and the captions of the photos you picked, are on the public page the next time you publish it. They're kept in `shares/stories.json`.
 

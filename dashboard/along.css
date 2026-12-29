@@ -16,6 +16,8 @@
 #along .acts .main-button:hover { background: #a8005a; }
 #along .main-button:disabled { background: rgb(20 48 74 / .8); opacity: 1; cursor: progress; }
 #along .card { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 120px); overflow-y: auto; background: #fff; color: #14304a; border-radius: 4px; padding: 28px 30px; }
+#along .card.first { left: auto; right: 40px; transform: translateY(-50%); }
+@media (max-width: 1000px) { #along .card.first { left: 16px; right: 16px; width: auto; top: auto; bottom: 44px; transform: none; max-height: 46dvh; } }
 #along .card h2 { margin: 0 0 4px; font-size: 27px; line-height: 1.15; font-weight: 850; letter-spacing: -.015em; text-wrap: balance; }
 #along .card p { margin: 0 0 14px; max-width: 60ch; font-size: 17px; line-height: 1.5; }
 #along .card .quiet { font-size: 15px; }
@@ -47,10 +49,42 @@
 #along .post::after { content: ""; position: absolute; left: 50%; top: 100%; width: 2px; height: 14px; margin-left: -1px; background: #fff; }
 #along .post { margin-top: -14px; }
 #along .post.met { opacity: .55; }
+#along .words { min-width: 0; flex: 1 1 340px; }
+#along .near { margin: 0; font-size: 19px; line-height: 1.25; font-weight: 800; text-shadow: 0 1px 6px rgb(12 33 54 / .7); }
+#along .near + .said { font-size: 16px; font-weight: 600; }
+#along .where { position: absolute; left: 20px; top: 16px; width: 244px; display: grid; gap: 8px; }
+#along .sheet { position: relative; min-height: 48px; }
+#along .small { display: block; width: 244px; height: 178px; padding: 0; border: 3px solid #fff; border-radius: 4px; background: #d5dfe5; overflow: hidden; font: inherit; z-index: 0; }
+#along .small .leaflet-tile-pane { filter: grayscale(.45) contrast(.95); }
+#along .compass { position: absolute; left: 9px; bottom: 9px; width: 42px; height: 42px; z-index: 1; pointer-events: none; filter: drop-shadow(0 1px 3px rgb(12 33 54 / .5)); }
+#along .compass .n { font: 800 9px Overpass, sans-serif; fill: #14304a; }
+#along .where .acts { gap: 6px; }
+#along .where select { font: inherit; font-weight: 650; color: #fff; background: rgb(20 48 74 / .8); border: 0; border-radius: 4px; padding: 8px 6px; flex: 1 1 100%; min-width: 0; }
+#along .where select option { color: #14304a; background: #fff; }
+#along .where .acts button { padding: 7px 12px; }
+#along .where .acts button[aria-pressed=true] { background: #fff; color: #14304a; }
+#along .name { pointer-events: none; padding-bottom: 9px; }
+#along .name span { display: block; white-space: nowrap; font-size: 14px; font-weight: 750; line-height: 1.2; color: #14304a; background: rgb(255 255 255 / .9); padding: 3px 7px 2px; border-radius: 2px; }
+#along .name::after { content: ""; position: absolute; left: 50%; bottom: 0; width: 2px; height: 9px; margin-left: -1px; background: #fff; }
+#along .name.city span { font-size: 16px; }
+#along .name.pass span, #along .name.peak span { color: #fff; background: rgb(20 48 74 / .85); }
+#along .track { margin-top: 20px; }
+#along .stop-name { font: 650 12.5px Overpass, "PingFang TC", sans-serif; fill: #fff; }
 @media (max-width: 800px) {
+  #along .where { left: 10px; top: 10px; width: 132px; gap: 6px; }
+  #along .small { width: 132px; height: 104px; border-width: 2px; }
+  #along .compass { width: 32px; height: 32px; left: 6px; bottom: 6px; }
+  #along .where select { font-size: 13px; padding: 7px 4px; }
+  #along .where .acts button { font-size: 13px; padding: 6px 10px; }
+  #along .near { font-size: 17px; }
+  #along .near + .said { font-size: 14.5px; }
+  #along .name span { font-size: 12.5px; }
+  #along .words { flex-basis: 100%; }
+  #along .track { margin-top: 18px; }
   #along .card { padding: 22px 20px; }
   #along .card h2 { font-size: 23px; }
-  #along .hud { left: 14px; right: 14px; bottom: 34px; }
+  #along .hud { left: 14px; right: 14px; bottom: 48px; }
+  #along:has(.shot:not([hidden])) .where { visibility: hidden; }
   #along .said { font-size: 16px; width: 100%; }
   #along .acts button { padding: 8px 11px; }
   #along .hud .pace { display: none; }

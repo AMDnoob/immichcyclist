@@ -43,3 +43,6 @@
   #print { grid-template-columns: minmax(0, 1fr); grid-template-rows: 44vh minmax(0, 1fr); }
   #print form { border-left: 0; border-top: 1px solid var(--line); padding: 16px; }
 }
+#print select[name=facing] { display: block; width: 100%; margin-top: 6px; padding: 9px 8px; border: 1.5px solid var(--line); border-radius: 4px; background: var(--white); font: inherit; font-size: 15px; color: inherit; }
+#print .pictures { display: grid; gap: 12px; }
+#print .pictures[hidden] { display: none; }

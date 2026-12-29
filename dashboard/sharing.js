@@ -65,6 +65,9 @@ const link = draft => (!draft && t.site || location.origin) + "/share/" + state.
 
 const shown = p => { const v = p.clips || 0, n = p.shown - v, s = (k, w) => k ? t.num(k) + " " + w + (k === 1 ? "" : "s") : ""; return [s(n, "photo"), s(v, "clip")].filter(Boolean).join(" and "); };
 
+const STATS = [["speed", "Speed and riding time"], ["power", "Power"], ["heart", "Heart rate"], ["cadence", "Cadence"]];
+const ticked = of => [...of.querySelectorAll("input[name=stat]:checked")].map(b => b.value);
+
 function draw() {
   if (!box) return;
   const { el, num } = t, ready = state.rides.filter(r => r.file), form = el("form", {}, head());
@@ -114,9 +117,11 @@ function draw() {
     el("label", { className: "pick" }, el("input", { type: "checkbox", name: "names", checked: last ? last.names : true }), "Show ride names"),
     el("label", { className: "pick" }, el("input", { type: "checkbox", name: "sound", checked: last && last.sound != null ? last.sound : true }), "Keep the sound in clips"),
     el("label", { className: "pick" }, el("input", { type: "checkbox", name: "prints", checked: last && last.prints != null ? last.prints : true }), "Let visitors make 3D prints of these rides"),
-    el("p", { className: "quiet", textContent: "Places where your rides often start or finish, like home, are always hidden for at least 1 kilometer around, on every ride. Dates, times, speeds and heart rate are never on the page. Heights are, and so is the temperature, if your ride files have it." }), told);
+    el("label", { className: "pick" }, el("input", { type: "checkbox", name: "comments", checked: last && last.comments != null ? last.comments : true }), "Let visitors write comments. You approve each one before anyone sees it"),
+    el("div", {}, el("span", { className: "name", textContent: "Ride statistics on the page" }), ...STATS.map(([k, text]) => el("label", { className: "pick" }, el("input", { type: "checkbox", name: "stat", value: k, checked: last && last.stats ? last.stats.includes(k) : true }), text))),
+    el("p", { className: "quiet", textContent: "Statistics come from your own ride files, and leave out the hidden parts. Places where your rides often start or finish, like home, are always hidden for at least 1 kilometer around, on every ride. The dates of your rides are never on the page. Heights are, and so is the temperature, if your ride files have it." }), told);
 
-  const wants = () => ({ title: form.elements.title.value, about: form.elements.about.value, sound: form.elements.sound.checked, ids: boxes().filter(b => b.checked).map(b => +b.value), names: form.elements.names.checked, trim: +trim.value, prints: form.elements.prints.checked,
+  const wants = () => ({ title: form.elements.title.value, about: form.elements.about.value, sound: form.elements.sound.checked, ids: boxes().filter(b => b.checked).map(b => +b.value), names: form.elements.names.checked, trim: +trim.value, prints: form.elements.prints.checked, comments: form.elements.comments.checked, stats: ticked(form),
     photos: shots ? Object.entries(shots).filter(([id]) => boxes().some(b => b.checked && b.value === id)).flatMap(([, p]) => p.filter(x => picks.has(x))) : [...picks] });
   const make = el("button", { type: "button", onclick: () => act("build", wants()) });
   // A preview that no longer matches your choices can't be published: that would put the old version online
@@ -124,7 +129,7 @@ function draw() {
   const stale = el("p", { hidden: true, textContent: "You've changed something since this preview, and it isn't in it yet. Update the preview below, then publish." });
   compare = () => {
     const now = wants(), d = state.draft, set = a => [...a || []].map(String).sort().join();
-    const same = d && now.title.trim() === d.title && now.names === d.names && now.trim === d.trim && now.prints === !!d.prints && now.about.trim() === (d.about || "").trim() && now.sound === (d.sound ?? true) && state.words === d.words && set(now.ids) === set(d.ids) && set(now.photos) === set(d.photos);
+    const same = d && now.title.trim() === d.title && now.names === d.names && now.trim === d.trim && now.prints === !!d.prints && now.comments === !!d.comments && set(now.stats) === set(d.stats) && now.about.trim() === (d.about || "").trim() && now.sound === (d.sound ?? true) && state.words === d.words && set(now.ids) === set(d.ids) && set(now.photos) === set(d.photos);
     const a = now.ids.filter(i => state.stories.includes(i)).length, b = state.captions.filter(x => picks.has(x)).length, parts = [a && `${num(a)} ${a === 1 ? "story" : "stories"}`, b && `${num(b)} ${b === 1 ? "caption" : "captions"}`].filter(Boolean);
     told.hidden = !parts.length; told.textContent = `The page will also have the ${parts.join(" and ")} you wrote for these rides.`;
     publish.hidden = !same; stale.hidden = !d || same;
@@ -158,7 +163,7 @@ function adding() {
 async function send(files) {
   files = [...files]; if (!files.length) return;
   const f = box.querySelector("form").elements;
-  if (f.title) kept = { title: f.title.value, about: f.about.value, sound: f.sound.checked, names: f.names.checked, trim: +f.trim.value, prints: f.prints.checked, ids: [...box.querySelectorAll("input[name=ride]:checked")].map(b => +b.value) };
+  if (f.title) kept = { title: f.title.value, about: f.about.value, sound: f.sound.checked, names: f.names.checked, trim: +f.trim.value, prints: f.prints.checked, comments: f.comments.checked, stats: ticked(box), ids: [...box.querySelectorAll("input[name=ride]:checked")].map(b => +b.value) };
   const had = new Set(state.rides.filter(r => r.file).map(r => r.id)); added = new Set();      // only new rides get ticked, never one you unticked
   let good = 0, elsewhere = 0; const bad = [];
   for (const [i, file] of files.entries()) {

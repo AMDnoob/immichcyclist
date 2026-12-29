@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PIL import Image, ImageOps
+import landmarks
 
 STATE = os.environ.get("STATE_DIR", "/state")
 HOME = os.environ.get("SHARES_DIR", "/shares")
@@ -39,7 +40,7 @@ class ShareError(Exception):
 
 # ---------- your Strava download ----------
 def read_fit(data):
-    """Positions from a FIT file: [(lat, lon, altitude or None, time or None)]"""
+    """Positions from a FIT file: [(lat, lon, altitude, time, temperature, heart rate, cadence, power)], with None for what's missing"""
     out, start = [], 0
     while start + 12 <= len(data) and data[start + 8:start + 12] == b".FIT":
         i = start + data[start]
@@ -87,10 +88,17 @@ def read_fit(data):
                     if find.get(13, (0, 0))[1] == 1:
                         v = struct.unpack_from("b", data, i + find[13][0])[0]
                         warm = None if v == 0x7F else v
-                    out.append((lat * 180 / 2 ** 31, lon * 180 / 2 ** 31, alt, when, warm))
+                    body = []
+                    for field, code, none in ((3, "B", 0xFF), (4, "B", 0xFF), (7, "H", 0xFFFF)):
+                        v = struct.unpack_from(big + code, data, i + find[field][0])[0] if find.get(field, (0, 0))[1] == struct.calcsize(code) else none
+                        body.append(None if v == none else v)
+                    out.append((lat * 180 / 2 ** 31, lon * 180 / 2 ** 31, alt, when, warm, *body))
             i += size
         start = end + 2
     return out
+
+
+EFFORT = {"hr": "h", "cad": "c", "Cadence": "c", "power": "w", "PowerInWatts": "w", "Watts": "w"}
 
 
 def read_xml(data):
@@ -101,7 +109,7 @@ def read_xml(data):
         if tag not in ("trkpt", "Trackpoint"):
             continue
         lat, lon, alt, when = p.get("lat"), p.get("lon"), None, None
-        warm = None
+        warm, body, within = None, {}, ""
         for c in p.iter():
             name = c.tag.rsplit("}", 1)[-1]
             if name in ("ele", "AltitudeMeters"):
@@ -114,12 +122,17 @@ def read_xml(data):
                     pass
             elif name == "atemp":
                 warm = c.text
+            elif name == "HeartRateBpm":                                       # TCX keeps the number in a Value inside
+                within = "h"
+            elif name in EFFORT or name == "Value" and within:
+                body.setdefault(EFFORT.get(name, within), c.text)
+                within = ""
             elif name == "LatitudeDegrees":
                 lat = c.text
             elif name == "LongitudeDegrees":
                 lon = c.text
         if lat and lon:
-            out.append((float(lat), float(lon), float(alt) if alt else None, when, float(warm) if warm else None))
+            out.append((float(lat), float(lon), float(alt) if alt else None, when, float(warm) if warm else None, *(float(body[k]) if body.get(k) else None for k in "hcw")))
     return out
 
 
@@ -128,16 +141,19 @@ def positions(data):
 
 
 def grid(points):
-    p = np.array([(q[0], q[1], np.nan if q[2] is None else q[2], q[3] or np.nan, np.nan if len(q) < 5 or q[4] is None else q[4]) for q in points], float).reshape(-1, 5)
+    nan = np.nan
+    p = np.array([[q[0], q[1], nan if q[2] is None else q[2], q[3] or nan] + [nan if len(q) <= k or q[k] is None else q[k] for k in range(4, 8)] for q in points], float).reshape(-1, 8)
+    for c, most in ((5, 240), (6, 220), (7, 2500)):                            # a sensor's nonsense
+        p[(p[:, c] < 0) | (p[:, c] > most), c] = nan
     return p[(np.abs(p[:, 0]) <= 90) & (np.abs(p[:, 1]) <= 180) & ((p[:, 0] != 0) | (p[:, 1] != 0))]
 
 
 def read_file(name):
-    """A ride from your download: array of (lat, lon, altitude, time, temperature). Rides added one at a time are in own/."""
+    """A ride from your download: array of (lat, lon, altitude, time, temperature, heart rate, cadence, power). Rides added one at a time are in own/."""
     root = os.path.realpath(OWN if name.startswith("own/") else EXPORT)
     full = os.path.realpath(os.path.join(root, name.removeprefix("own/")))
     if not full.startswith(root + os.sep):
-        return np.zeros((0, 5))
+        return np.zeros((0, 8))
     with open(full, "rb") as f:
         data = f.read()
     if data[:2] == b"\x1f\x8b":
@@ -357,6 +373,74 @@ def climbed(p):
     return up + high - low
 
 
+KINDS = {"speed": None, "power": 7, "heart": 5, "cadence": 6}
+
+
+def effort(pieces, want):
+    """Speed, power, heart rate and cadence on the shared part of a ride, from its own file: ({kind: averages}, {kind: values at even steps along it}).
+    No dates or times come out of this. Only the kinds in want are worked out."""
+    dist, took, at, before, n = [], [], [], 0.0, 0
+    speed, got = [], {k: [] for k in KINDS if k != "speed"}
+    for p in pieces:
+        d, t = length(p), p[:, 3]
+        ok = np.nonzero(~np.isnan(t))[0]
+        ok = ok[np.r_[True, np.diff(np.maximum.accumulate(t[ok])) > 0]] if len(ok) else ok
+        if len(ok) > 2:
+            T, D = t[ok], d[ok]
+            step, gone = np.diff(T), np.diff(D)
+            moving = (gone / step > .7) & (gone / step < 35)
+            lo, hi = np.maximum(T[:-1] - 4, T[0]), np.minimum(T[1:] + 4, T[-1])      # over about ten seconds, so GPS jitter isn't a sprint
+            v = (np.interp(hi, T, D) - np.interp(lo, T, D)) / (hi - lo)
+            raw = gone / step
+            leap = np.r_[False, np.abs(np.diff(raw)) > 6] | (raw > 30)         # a position that jumps, as after a tunnel, says nothing about speed
+            when = (T[:-1] + T[1:]) / 2
+            bad = np.sort(when[leap])
+            if len(bad):
+                k = np.clip(np.searchsorted(bad, when), 1, len(bad) - 1) if len(bad) > 1 else np.zeros(len(when), int)
+                v = np.where(np.minimum(np.abs(when - bad[k]), np.abs(when - bad[np.maximum(k - 1, 0)])) < 8, np.nan, v)
+            v = np.where(moving & (v < 30), v, np.nan)
+            dist.append(np.where(moving, gone, 0)); took.append(np.where(moving, step, 0)); at.append(before + D[:-1] + gone / 2); speed.append(v)
+            for k, c in KINDS.items():
+                if c:
+                    got[k].append(np.where(step <= 30, p[ok[1:], c], np.nan))
+        before += d[-1]
+    if not took or sum(x.sum() for x in took) < 60:
+        return {}, {}
+    dist, took, at, v = (np.concatenate(x) for x in (dist, took, at, speed))
+    time_, sums, lines = took.sum(), {}, {}
+    n = int(min(900, max(40, before // 60)))                                   # steps along the ride
+    bins = np.minimum(n - 1, (at / before * n).astype(int))
+
+    def line(x, digits):
+        fine = ~np.isnan(x) & (took > 0)
+        total, weight = np.bincount(bins[fine], x[fine] * took[fine], n), np.bincount(bins[fine], took[fine], n)
+        some = np.nonzero(weight)[0]
+        return np.round(np.interp(np.arange(n), some, total[some] / weight[some]), digits).tolist() if len(some) > 1 else None
+    if "speed" in want and not np.isnan(v).all():
+        sums["speed"] = {"avg": round(float(dist.sum() / time_), 2), "max": round(float(np.nanmax(v)), 2), "time": round(float(time_) / 60) * 60}
+        lines["speed"] = line(v, 1)
+    for k, c in KINDS.items():
+        if not c or k not in want:
+            continue
+        x = np.concatenate(got[k])
+        fine = ~np.isnan(x) & (took > 0)
+        if took[fine].sum() < .5 * time_:                                      # a sensor that was off for most of it says little
+            continue
+        if k == "cadence":
+            fine &= x > 0
+        if not fine.any() or x[fine].max() <= 0:
+            continue
+        sums[k] = {"avg": round(float(np.average(x[fine], weights=took[fine]))), "max": round(float(x[fine].max()))}
+        if k == "power":
+            each = np.repeat(x[fine], np.clip(took[fine], 1, 30).astype(int))
+            if len(each) > 1200:
+                soft = np.convolve(each, np.ones(30) / 30, "valid")
+                sums[k]["np"] = round(float((soft ** 4).mean() ** .25))
+            sums[k]["kj"] = round(float((x[fine] * took[fine]).sum() / 1000))
+        lines[k] = line(x, 0)
+    return sums, {k: x for k, x in lines.items() if x}
+
+
 def encode(p):
     """Google's encoded polyline format, five decimals (about a meter)."""
     out, was = [], (0, 0)
@@ -567,7 +651,7 @@ def find(country):
 
 def build(country, ids, title, names, trim, ends, photos, fetch, prints, extra, job):
     """Writes a draft. photos: {ride: the photos you chose}. fetch: gets a photo from Immich. prints: whether visitors can make 3D prints.
-    extra: {"about", "rides", "photos": your words, "sound": whether clips keep theirs, "video": gets a clip from Immich}. ends: {ride: its start and finish} for all your rides, for finding the places to hide."""
+    extra: {"about", "rides", "photos": your words, "sound": whether clips keep theirs, "video": gets a clip from Immich, "stats": which of KINDS to show, "comments": whether visitors can write}. ends: {ride: its start and finish} for all your rides, for finding the places to hide."""
     files, key = exported(), secret()
     rides, loaded = [], []
     for id in ids:
@@ -595,7 +679,7 @@ def build(country, ids, title, names, trim, ends, photos, fetch, prints, extra, 
     shutil.rmtree(draft, ignore_errors=True)
     os.makedirs(os.path.join(draft, "r"))
     os.makedirs(os.path.join(draft, "p"))
-    touched, shots = 0, []
+    touched, shots, order = 0, [], []
     for id, points in loaded:
         own = [(nudge(key, f"{id} {e}", points[e][:2], trim * .4), trim * 1.4) for e in (0, -1)] if trim else []
         whole = length(points)[-1]
@@ -608,8 +692,10 @@ def build(country, ids, title, names, trim, ends, photos, fetch, prints, extra, 
         n = len(rides)
         name = files[id][0].strip()[:120] if names else ""
         fine = [thin(p, 4) for p in pieces]
-        write(draft, f"r/{n}.json", {"pieces": [{"line": encode(p), "alt": alts(p)} for p in fine]})
-        rides.append({"name": name or f"Ride {n + 1}", "dist": round(dist), "climb": round(climb), "lines": [encode(thin(p, 20)) for p in pieces], "photos": [], "story": extra["rides"].get(str(id), "")})
+        sums, lines = effort(pieces, extra.get("stats") or ())
+        write(draft, f"r/{n}.json", {"pieces": [{"line": encode(p), "alt": alts(p)} for p in fine], "stats": lines, "places": landmarks.along(fine) if extra.get("places", True) else []})
+        order.append(id)
+        rides.append({"stats": sums, "name": name or f"Ride {n + 1}", "dist": round(dist), "climb": round(climb), "lines": [encode(thin(p, 20)) for p in pieces], "photos": [], "story": extra["rides"].get(str(id), "")})
         shots += [(rides[-1], *x) for x in placed(photos.get(id, []), pieces, own + hidden)]
         everything += pieces
         total += dist; up += climb
@@ -673,11 +759,11 @@ def build(country, ids, title, names, trim, ends, photos, fetch, prints, extra, 
             r["name"] = f"{r['name']} {k + 1}"
     job["roads"] = True
     write(draft, "roads.json", roads([p[:, :3] for p in everything]))
-    write(draft, "index.json", {"title": title, "country": country, "rides": rides, "dist": round(total), "climb": round(up), "gaps": bool(touched), "prints": prints, "about": extra["about"]})
+    write(draft, "index.json", {"title": title, "country": country, "rides": rides, "dist": round(total), "climb": round(up), "gaps": bool(touched), "prints": prints, "about": extra["about"], "comments": bool(extra.get("comments"))})
     with lock:
         all_ = index()
         share = all_.get(id_, share)
-        share.update(draft={"title": title, "names": names, "trim": trim, "prints": prints, "ids": ids, "rides": len(rides), "hidden": len(hidden), "photos": [p["id"] for v in photos.values() for p in v], "shown": shown, "clips": sum("v" in p[6] for r in rides for p in r["photos"]), "about": extra["about"], "sound": extra["sound"], "words": extra["words"], "left": asked - len(shots), "failed": len(shots) - shown, "at": time.time()})
+        share.update(draft={"title": title, "names": names, "trim": trim, "prints": prints, "ids": ids, "order": order, "stats": list(extra.get("stats") or ()), "comments": bool(extra.get("comments")), "rides": len(rides), "hidden": len(hidden), "photos": [p["id"] for v in photos.values() for p in v], "shown": shown, "clips": sum("v" in p[6] for r in rides for p in r["photos"]), "about": extra["about"], "sound": extra["sound"], "words": extra["words"], "left": asked - len(shots), "failed": len(shots) - shown, "at": time.time()})
         shutil.rmtree(os.path.join(folder, "draft"), ignore_errors=True)
         os.replace(draft, os.path.join(folder, "draft"))
         all_[id_] = share

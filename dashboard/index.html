@@ -7,8 +7,8 @@
 <title>immichcyclist</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M1 28 11 13l6 7 7-14 7 22z' fill='%2314304a'/><circle cx='24' cy='6' r='5' fill='%23d6006c'/></svg>">
 <link rel="stylesheet" href="/leaflet/leaflet.css">
-<link rel="stylesheet" href="/print.css?v=2">
-<link rel="stylesheet" href="/along.css?v=1">
+<link rel="stylesheet" href="/print.css?v=3">
+<link rel="stylesheet" href="/along.css?v=2">
 <style>
 @font-face { font-family: Overpass; src: url(/overpass.woff2) format("woff2"); font-weight: 100 900; font-display: swap; }
 :root { --ink: #14304a; --slate: #52697b; --mist: #e6edf1; --line: #c9d6de; --white: #fff; --route: #d6006c; --g0: #a9bfcc; --g1: #6d8ca1; --g2: #b0467f; --g3: #d6006c; --s0: #e08ab6; --s1: #cf4f93; --s2: #a8005a; --s3: #5e0034; }
@@ -199,6 +199,15 @@ button { cursor: pointer; }
 #sync { padding: 10px 18px 0; border-top: 1px solid var(--line); font-size: 14px; line-height: 1.4; }
 #sync a { color: inherit; }
 #sync + footer { border: 0; }
+#talk { padding: 10px 16px; background: var(--mist); }
+#talk .link { color: var(--ink); font-weight: 650; padding: 0; }
+#options .talk { list-style: none; margin: 0 0 12px; padding: 0; }
+#options .talk li { border-top: 1px solid var(--line); padding: 14px 0; overflow-wrap: anywhere; }
+#options .talk li::after { content: ""; display: block; clear: both; }
+#options .talk img { float: right; width: 92px; height: 62px; object-fit: cover; border-radius: 2px; margin: 0 0 8px 12px; }
+#options .talk span { color: var(--slate); }
+#options .talk .words { white-space: pre-line; }
+#options .talk textarea { display: block; width: 100%; margin-bottom: 10px; padding: 9px 10px; border: 1.5px solid var(--line); border-radius: 4px; font: inherit; font-size: 16px; color: inherit; }
 #notice { padding: 10px 16px; font-size: 14px; line-height: 1.4; background: var(--mist); }
 #fly:hover { background: #a8005a; border-color: #a8005a; }
 #plot { position: relative; height: 212px; touch-action: pan-y; cursor: crosshair; }
@@ -293,9 +302,10 @@ button { cursor: pointer; }
       <select id="mate" aria-label="Friend" hidden></select>
     </header>
     <p id="notice" role="status" hidden></p>
+    <p id="talk" role="status" hidden><button class="link"></button></p>
     <ul id="rides"></ul>
     <p id="sync" hidden><span role="status"></span> <button class="link">Check now</button></p>
-    <footer><button class="link" id="group"></button><button class="link" id="units"></button><button class="link" id="settings">Settings</button><button class="link" id="logout">Sign out</button></footer>
+    <footer><button class="link" id="group"></button><button class="link" id="units"></button><button class="link" id="comments" hidden>Comments</button><button class="link" id="settings">Settings</button><button class="link" id="logout">Sign out</button></footer>
   </nav>
   <main id="main">
     <div id="title">
@@ -316,6 +326,6 @@ button { cursor: pointer; }
 </div>
 
 <script src="/leaflet/leaflet.js"></script>
-<script src="/app.js?v=19"></script>
+<script src="/app.js?v=20"></script>
 </body>
 </html>

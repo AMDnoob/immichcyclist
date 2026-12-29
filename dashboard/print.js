@@ -2,6 +2,7 @@
 import * as THREE from "/three/three.module.js";
 
 let opener_ = null, box = null, scene, camera, renderer, model, tools, subject, latest = 0, wait, turn = { a: -.5, b: .85, far: 330 }, setup = {}, chosen = new Set(), albums = null;
+let hung = false, faced = false;           // whether the map hangs, and whether you chose how pictures face
 const MOST = 12;                          // picture frames on one print
 // Filaments by slot for each kind of print. 5 to 8 are the route and title pieces, 9 the lakes, 10 to 13 the days and 14 to 17 the four tones of printed pictures. Each group has a file of its own.
 const glue = { 5: "#e2622a", 6: "#2b2b2b", 7: "#f1eee6", 8: "#b3202a", 9: "#3f86c4", 10: "#e2622a", 11: "#f2b632", 12: "#8a3ffc", 13: "#d6336c", 14: "#2b2b2b", 15: "#6b4a35", 16: "#c3a27c", 17: "#f1eee6" }, sets = {
@@ -24,7 +25,7 @@ const keys = e => { if (e.key === "Escape") { e.stopImmediatePropagation(); clos
 export function open(what, helpers) {
   close();
   opener_ = document.activeElement;
-  subject = what; tools = helpers; chosen = new Set(); albums = null;
+  subject = what; tools = helpers; chosen = new Set(); albums = null; hung = faced = false;
   setup = tools.config || {};
   const { el, num, far, high, day } = tools, r = subject.ride, land = subject.kind === "ride" && !r.type.startsWith("Virtual");
   const canProfile = subject.kind === "ride" && r.points.length > 1 && r.points[0][1] != null;
@@ -78,7 +79,8 @@ export function open(what, helpers) {
       el("p", { className: "small", id: "qr-note" }))));
   form.append(el("fieldset", { className: "map glued", id: "frames", hidden: true }, el("legend", { textContent: "Picture frames" }),
     pick("frames", "none", "None", true), pick("frames", "print", "Your photos, printed in four tones", false), pick("frames", "paper", "Frames for paper photos", false),
-    group("pictures", el("p", { className: "small", id: "frames-say" }), size("psize", "Picture width", 18, 70, 30), el("div", { id: "album" }))));
+    group("pictures", el("p", { className: "small", id: "frames-say" }), el("label", {}, el("span", { className: "name", textContent: "The map will" }), el("select", { name: "facing" }, el("option", { value: "up", textContent: "Lie on a table: pictures stand up" }), el("option", { value: "out", textContent: "Hang on a wall: pictures face out" }))),
+      size("psize", "Picture width", 18, 70, 30), el("div", { id: "album" }))));
   form.append(el("fieldset", { className: "map" }, el("legend", { textContent: "Mounting" }),
     pick("mount", "none", "None", true), pick("mount", "magnets", "Holes for magnets underneath", false), pick("mount", "wall", "Slots for hanging on screws", false),
     group("magnets", size("magnet", "Magnet diameter", 2, 15, saved("magnet", 6)), size("deep", "Magnet thickness", .5, 6, saved("deep", 3)))));
@@ -105,7 +107,7 @@ export function open(what, helpers) {
     hint.textContent = "This is your public page for " + tools.the(place) + ".";
     if (form.elements.qr.checked && box) preview();
   }).catch(() => {});
-  form.addEventListener("input", e => {
+  form.addEventListener("input", e => { if (e.target.name === "facing") faced = true;
     const f = form.elements, n = e.target.name;
     if (e.target.type === "color") return;
     if (n === "layout") {                                                      // tiles are for bigger maps, so start them bigger
@@ -184,7 +186,11 @@ function show() {
   f.querySelector("div.qr").hidden = !e.qr.checked;
   const kind = e.frames.value; f.querySelector(".pictures").hidden = kind === "none";
   if (albums && !albums.length) f.querySelector("#frames").hidden = true;
-  f.querySelector("#frames-say").textContent = kind === "paper" ? "Each frame stands where the photo was taken. The download includes a PDF with your photos at the right size, to print, cut out and glue in. This looks sharpest."
+  const hangs = e.mount.value !== "none";
+  if (hangs !== hung) { hung = hangs; if (!faced) e.facing.value = hangs ? "out" : "up"; }       // follow the mounting, until you choose
+  f.querySelector("#frames-say").textContent = e.facing.value === "out" ? (kind === "paper" ? "Each frame faces out on a short leg, just above the spot where the photo was taken, and right side up with north at the top. The download includes a PDF with your photos, to print, cut out and glue in. This looks sharpest."
+    : "Each picture faces out on a short leg, just above the spot where the photo was taken, and right side up with north at the top. It's made of four filaments, so you'll see shapes and shadows rather than fine detail.") + " Glue each leg into its hole, then the picture with the same number on top."
+    : kind === "paper" ? "Each frame stands where the photo was taken. The download includes a PDF with your photos at the right size, to print, cut out and glue in. This looks sharpest."
     : "Each picture stands where the photo was taken. It's made of four filaments, so you'll see shapes and shadows rather than fine detail. Photos with one clear subject work best.";
   if (kind !== "none" && !chosen.size && albums) suggest();
   f.querySelector(".magnets").hidden = e.mount.value !== "magnets";
@@ -197,7 +203,7 @@ function choices(form_) {
     title: v.title, detail: v.detail, photos: !!v.photos, form: form_, layout: v.layout, tile: v.tile, keys: !!v.keys, long: v.long,
     width: flat ? v.pwidth : v.width, depth: v.depth, hill: v.hill, base: v.base, height: v.height, thick: v.thick, bedx: v.bedx, bedy: v.bedy,
     color: v.color, smooth: !!v.smooth, route: v.route, limit: v.limit, water: !!v.water, flags: !!v.flags, qr: !!v.qr && (form_ !== "preview" || /^https?:\/\/\S{3,}$/.test(v.address)), address: v.address, metric: tools.metric,
-    mount: v.mount, magnet: v.magnet, deep: v.deep, gap: v.gap, pictures: v.frames !== "none" && chosen.size ? { style: v.frames, size: v.psize, ids: [...chosen] } : null, colors: Array.from({ length: 17 }, (_, k) => tints[k + 1] || "#ffffff") };
+    mount: v.mount, magnet: v.magnet, deep: v.deep, gap: v.gap, pictures: v.frames !== "none" && chosen.size ? { style: v.frames, size: v.psize, facing: v.facing, ids: [...chosen] } : null, colors: Array.from({ length: 17 }, (_, k) => tints[k + 1] || "#ffffff") };
 }
 
 async function ask(form_, kind) {
@@ -240,7 +246,8 @@ async function preview() {
   if (before !== model.userData.key) turn = stands ? { a: -.35, b: .18, far: 0 } : { a: -.45, b: .8, far: 0 };
   if (head.frames === "paper") for (const p of head.pictures) {                // show the photos in their frames
     const [a, b] = p.size, m = new THREE.Mesh(new THREE.PlaneGeometry(a, b), new THREE.MeshBasicMaterial({ color: 0xffffff }));
-    m.position.set(p.at[0] + a / 2 - left - w / 2, p.at[1] - .1 - front - h / 2, p.at[2] + b / 2); m.rotation.x = Math.PI / 2;
+    if (p.flat) m.position.set(p.at[0] + a / 2 - left - w / 2, p.at[1] + b / 2 - front - h / 2, p.at[2] + .1);
+    else { m.position.set(p.at[0] + a / 2 - left - w / 2, p.at[1] - .1 - front - h / 2, p.at[2] + b / 2); m.rotation.x = Math.PI / 2; }
     const now = model;
     new THREE.TextureLoader().load(tools.picture(p.key), t => {
       if (now !== model) return t.dispose();

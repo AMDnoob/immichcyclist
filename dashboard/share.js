@@ -12,6 +12,7 @@ const high = m => metric ? num(m) + " m" : num(m * 3.28084) + " ft";
 const get = async f => { const r = await fetch(base + "/" + f + (draft ? "?draft" : "")); if (!r.ok) throw new Error("gone"); return r.json(); };
 
 let data, tab = "rides", chosen = null, path = null, part = [0, 1], turn = 0;
+let writing = false, side = "rides", said = null, about = null;   // the open tab, the approved comments, and the photo a new comment is about
 /* path: { name, points: [[lat, lon, altitude or null, meters along, piece]], climb } */
 
 function line(s) {                         // Google's encoded polyline format
@@ -69,7 +70,7 @@ function look(n, k) {
   im.hidden = !!clip; v.hidden = !clip; v.pause();
   for (const e of [im, v]) { e.width = p[4]; e.height = p[5]; }
   if (clip) { v.poster = photo(p); v.src = clip; v.play().catch(() => {}); } else { v.removeAttribute("src"); im.src = photo(p); im.alt = own || "Photo " + (k + 1) + " of " + P.length + " from " + data.rides[n].name; }
-  $("#look p").replaceChildren(own ? el("strong", { textContent: own }) : "", el("span", { textContent: data.rides[n].name + ", " + facts(p) }));
+  $("#look p").replaceChildren(own ? el("strong", { textContent: own }) : "", el("span", { textContent: data.rides[n].name + ", " + facts(p) }), ...(said || []).filter(c => c.photo === p[0] && !c.to).map(c => el("span", { className: "word", textContent: c.name + ": " + c.text })));
   $("#prev").disabled = !k; $("#next").disabled = k === P.length - 1;
   for (const q of [P[k + 1], P[k - 1]]) if (q) new Image().src = photo(q);
   if (!box.open) box.showModal();
@@ -82,10 +83,90 @@ $("#look").onclose = () => { seen = null; $("#look video").pause(); };
 
 function fit(layer) { const b = layer.getBounds(); if (b.isValid()) map.fitBounds(b, { padding: [30, 30], animate: false }); }
 
+/* ---------- speed, power, heart rate and cadence ---------- */
+const KINDS = {
+  speed: { name: "Speed", say: v => num(metric ? v * 3.6 : v * 2.236936, 1) + (metric ? " km/h" : " mph"), scale: v => metric ? v * 3.6 : v * 2.236936 },
+  power: { name: "Power", say: v => num(Math.round(v)) + " W" }, heart: { name: "Heart rate", say: v => num(Math.round(v)) + " bpm", loose: true }, cadence: { name: "Cadence", say: v => num(Math.round(v)) + " rpm", loose: true } };
+let kind = ""; try { kind = localStorage.getItem("share-stat") || ""; } catch {}
+const quick = n => ((data.rides[n].stats || {}).speed || {}).avg || 0;
+const hours = s => { const m = Math.round(s / 60); return m < 60 ? m + " min" : num(Math.floor(m / 60)) + " h " + m % 60 + " min"; };
+// What each was at a share of the way along (0 to 1)
+function valuesAt(S, f, only) { return Object.keys(KINDS).filter(k => S && (S[k] || []).length && (!only || only.includes(k))).map(k => KINDS[k].say(S[k][Math.min(S[k].length - 1, Math.max(0, Math.floor(f * S[k].length)))])); }
+function inPart(S, k) {                    // the average over the chosen part: slow stretches take longer, so they count for more
+  const V = S[k], a = Math.floor(part[0] * V.length), b = Math.max(a + 1, Math.ceil(part[1] * V.length)); let sum = 0, of = 0;
+  for (let i = a; i < b; i++) { const v = S.speed ? Math.max(.5, S.speed[Math.min(S.speed.length - 1, Math.floor(i / V.length * S.speed.length))]) : 1; sum += V[i] / v; of += 1 / v; }
+  return sum / of;
+}
+function stats() {
+  const box = $("#stats"), whole = part[0] === 0 && part[1] === 1, sums = path && path.sums || {}, S = path && path.stats || {}, some = tab === "rides" ? Object.keys(KINDS).filter(k => sums[k]) : [];
+  box.hidden = !some.length; if (!some.length) return;
+  const now = some.includes(kind) && S[kind] ? kind : "";
+  $("#kinds").replaceChildren(...some.map(k => {
+    const s = sums[k], K = KINDS[k], more = now === k && whole ? [k === "speed" ? "highest " + K.say(s.max) : "highest " + num(s.max), s.np ? "weighted " + num(s.np) + " W" : "", s.kj ? num(s.kj) + " kJ of work" : ""].filter(Boolean).join(", ") : "";
+    const b = el("button", { type: "button", disabled: !S[k], onclick: () => { kind = now === k ? "" : k; try { localStorage.setItem("share-stat", kind); } catch {} stats(); map.invalidateSize({ animate: false }); } }, el("span", { textContent: K.name }), el("strong", { textContent: K.say(whole || !S[k] ? s.avg : inPart(S, k)) + (more ? ", " + more : "") }));
+    b.setAttribute("aria-pressed", String(now === k)); return b;
+  }), ...(whole && sums.speed && sums.speed.time ? [el("button", { type: "button", tabIndex: -1, disabled: true, style: "opacity:1" }, el("span", { textContent: "Time riding" }), el("strong", { textContent: hours(sums.speed.time) }))] : []));
+  const box2 = $("#trace"), g = $("#trace svg"); box2.hidden = !now; g.replaceChildren(); if (!now) return;
+  const K = KINDS[now], W = box2.clientWidth, H = box2.clientHeight, V = S[now].map(K.scale || (v => v)), n = Math.min(V.length, Math.max(20, Math.floor(W / 4)));
+  const v = Array.from({ length: n }, (_, i) => { const a = Math.floor(i / n * V.length), b = Math.max(a + 1, Math.floor((i + 1) / n * V.length)); return V.slice(a, b).reduce((x, y) => x + y, 0) / (b - a); });
+  const order = [...v].sort((a, b) => a - b), top = order[n - 1], q = f => order[Math.floor(f * (n - 1))], cuts = [q(.25), q(.5), q(.75)], tone = x => cuts.filter(c => x > c).length;
+  const zero = K.loose ? Math.floor(order[0] / 10) * 10 : 0, step = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000].find(s => (top - zero) / s <= 3) || 2000, roof = Math.max(top, zero + step), Y = x => H - 2 - (x - zero) / (roof - zero || 1) * (H - 12);
+  for (let i = 0; i < n;) { let j = i; const c = tone(v[i]); while (j + 1 < n && tone(v[j + 1]) === c) j++; let d = `M${(i / n * W).toFixed(1)} ${H - 2}`; for (let b = i; b <= j; b++) d += `V${Y(v[b]).toFixed(1)}H${((b + 1) / n * W).toFixed(1)}`; g.append(svg("path", { d: d + `V${H - 2}Z`, fill: `var(--s${c})` })); i = j + 1; }
+  for (let t = zero + (K.loose ? 0 : step); t <= roof; t += step) { g.append(svg("line", { x1: 0, x2: W, y1: Y(t), y2: Y(t), stroke: "var(--line)", "stroke-width": 1 })); const l = svg("text", { x: 2, y: Math.max(11, Y(t) - 3), class: "axis" }); l.textContent = num(t) + (t + step > roof ? K.say(0).replace(/^[-\d.,]+/, "") : ""); g.append(l); }
+}
+
+/* ---------- comments ---------- */
+async function loadTalk() {
+  try { said = (await get("comments.json")).comments; } catch { said = null; }
+  for (const e of [$('.which [data-tab="talk"]'), $("#talk-photo")]) e.hidden = !said;
+  if (said) { talk(); mark_(); }
+}
+const mine = n => said ? said.filter(c => n == null || c.ride === n) : [];
+const mark_ = () => { const b = $("#talk-one"), n = chosen == null ? 0 : mine(chosen).length; b.hidden = !said || tab !== "rides" || chosen == null; b.textContent = n ? "Comments (" + n + ")" : "Comment"; };
+function talk() {
+  if (!said) return;
+  const all = said.length; $('.which [data-tab="talk"]').textContent = all ? "Comments (" + num(all) + ")" : "Comments";
+  const f = $("#write").elements, pick_ = f.about, want = about ? String(about.n) : chosen == null ? "" : String(chosen);
+  if (pick_.options.length !== data.rides.length + 1) pick_.replaceChildren(el("option", { value: "", textContent: "The whole page" }), ...data.rides.map((r, n) => el("option", { value: n, textContent: r.name })));
+  pick_.value = want;
+  $("#about-photo").hidden = !about; if (about) $("#about-photo img").src = photo([about.name], true);
+  if (!f.name.value) try { f.name.value = localStorage.getItem("comment-name") || ""; } catch {}
+  for (const x of $("#write").querySelectorAll("input, textarea, select, .main-button")) x.disabled = draft;
+  $("#write > .quiet").textContent = draft ? "Visitors can write here once this page is published." : "Comments show up here once the rider has read and approved them.";
+  const show_ = mine(chosen), day = s => new Date(s + "T12:00:00Z").toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
+  const one = c => {
+    const k = c.photo && c.ride != null ? shots(c.ride).findIndex(p => p[0] === c.photo) : -1;
+    return el("li", {}, el("strong", { textContent: c.mine ? "The rider" : c.name }), el("span", { className: "quiet", textContent: "  " + day(c.day) }), el("p", { textContent: c.text }),
+      !c.to && k >= 0 ? el("button", { type: "button", className: "pic", onclick: () => look(c.ride, k) }, el("img", { src: photo(shots(c.ride)[k], true), alt: "The photo this is about", loading: "lazy" })) : "",
+      !c.to && c.ride != null && chosen == null ? el("button", { type: "button", className: "link", textContent: data.rides[c.ride].name, onclick: () => { location.hash = "ride-" + (c.ride + 1); } }) : "",
+      ...(c.to ? [] : [said.filter(x => x.to === c.id)].filter(a => a.length).map(a => el("ul", {}, ...a.map(one)))));
+  };
+  $("#begin").hidden = writing || !said.length; $("#write").hidden = !writing && !!said.length;      // reading comes first where there's something to read
+  const heads = show_.filter(c => !c.to || !said.some(x => x.id === c.to)).reverse();
+  $("#said").replaceChildren(...heads.map(one), ...(chosen != null && said.length > show_.length ? [el("li", {}, el("button", { type: "button", className: "link", textContent: "Show comments on every ride", onclick: () => { history.replaceState(null, "", location.pathname + location.search); pick(null); } }))] : []));
+}
+$("#begin").onclick = () => { writing = true; talk(); $("#write textarea").focus(); };
+$("#write select").onchange = e => { about = null; const v = e.target.value; if (v === "") { history.replaceState(null, "", location.pathname + location.search); pick(null); } else location.hash = "ride-" + (+v + 1); };
+$("#about-photo button").onclick = () => { about = null; talk(); };
+$("#write").onsubmit = async e => {
+  e.preventDefault(); const f = e.target.elements, b = $("#write .main-button"), told = $("#sent"), v = f.about.value;
+  b.disabled = true; told.hidden = true;
+  try {
+    const r = await fetch(base + "/comment", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ride: v === "" ? null : +v, photo: about ? about.name : null, name: f.name.value, text: f.text.value, web: f.web.value }) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "");
+    try { localStorage.setItem("comment-name", f.name.value.trim()); } catch {}
+    f.text.value = ""; about = null; writing = false; talk(); told.textContent = "Sent. Your comment will show up here once the rider has approved it.";
+  } catch (x) { told.textContent = x instanceof TypeError || !x.message ? "That didn't go through. Check your connection and try again." : x.message; }
+  told.hidden = false; b.disabled = false;
+};
+const toTalk = write => { writing = write; open("talk"); if (innerWidth <= 800) $("#side").scrollIntoView(); if (!draft && write) $("#write textarea").focus({ preventScroll: innerWidth <= 800 }); };
+$("#talk-one").onclick = () => { about = null; toTalk(!mine(chosen).length); };
+$("#talk-photo").onclick = () => { const s = seen; $("#look").close(); about = { n: s.n, name: shots(s.n)[s.k][0] }; if (chosen !== s.n) { const keep = about; history.replaceState(null, "", "#ride-" + (s.n + 1)); pick(s.n); about = keep; } toTalk(true); };
+
 /* ---------- rides ---------- */
 function list() {
   const by = $("#order select").value, order = data.rides.map((_, n) => n), R = data.rides;
-  order.sort((a, b) => by === "name" ? R[a].name.localeCompare(R[b].name) : by === "short" ? R[a].dist - R[b].dist : R[b][by] - R[a][by]);
+  order.sort((a, b) => by === "name" ? R[a].name.localeCompare(R[b].name) : by === "short" ? R[a].dist - R[b].dist : by === "fast" ? quick(b) - quick(a) : R[b][by] - R[a][by]);
   $("#rides").replaceChildren(...order.map(n => {
     const b = el("button", { onclick: () => { location.hash = "ride-" + (n + 1); } }, shots(n).length ? el("img", { src: photo(shots(n)[shots(n).length >> 1], true), alt: "", loading: "lazy" }) : "",
       el("strong", { textContent: R[n].name }), el("span", { textContent: far(R[n].dist) + (R[n].climb ? ", " + high(R[n].climb) + " of climbing" : "") + (shots(n).length ? ", " + things(shots(n)) : "") }));
@@ -105,24 +186,25 @@ let along = null, setting = false;
 async function fly(n) {
   if (setting) return; setting = true;
   try {
-    along ||= await import("/along.js?v=2");
-    const r = data.rides[n], points = unfold(await get("r/" + n + ".json"));
+    along ||= await import("/along.js?v=3");
+    const r = data.rides[n], d = await get("r/" + n + ".json"), points = unfold(d), end = points.length && points[points.length - 1][3];
     if (points.length < 2) return;
     history.replaceState(null, "", "#ride-" + (n + 1)); if (tab === "rides") pick(n);
     along.open({ name: r.name, story: r.story, points, shots: shots(n).map(p => ({ id: p[0], src: photo(p), small: photo(p, true), film: film(p), d: p[3], lat: p[1], lon: p[2], w: p[4], h: p[5], caption: (p[6] || {}).c, facts: facts(p) })) },
-      { el, far, high, next: n ? { name: data.rides[n - 1].name, go: () => fly(n - 1) } : null });      // the latest ride comes first in the list
+      { el, far, high, places: d.places || [], say: m => valuesAt(d.stats, m / end, ["speed", "power", "heart"]).join(", "), next: n ? { name: data.rides[n - 1].name, go: () => fly(n - 1) } : null });      // the latest ride comes first in the list
   } catch { alert("Ride along didn't load. Check your connection and try again."); } finally { setting = false; }
 }
 $("#fly-all").onclick = () => fly(data.rides.length - 1);
 $("#fly").onclick = () => fly(chosen);
 
 async function pick(n) {
-  chosen = n; list(); path = null; const mine = ++turn;
+  if (n !== chosen) about = null;
+  chosen = n; list(); talk(); path = null; const mine = ++turn;
   for (const l of rides) l.setStyle({ opacity: n == null ? .6 : .22 });
   if (n == null) return show();
   let d; try { d = await get("r/" + n + ".json"); } catch { return; }
   if (mine !== turn || tab !== "rides") return;
-  path = { name: data.rides[n].name, points: unfold(d) }; part = [0, 1];
+  path = { name: data.rides[n].name, points: unfold(d), stats: d.stats || {}, sums: data.rides[n].stats || {} }; part = [0, 1];
   show(); fit(picked);
   if (innerWidth <= 800) scrollTo({ top: 0 });
 }
@@ -165,7 +247,7 @@ function mark() {
   $("#foot h2").textContent = path.name;
   $("#facts").textContent = (whole ? "" : "Chosen part: ") + far(d) + (up >= 1 ? ", " + high(up) + " of climbing, highest point " + high(segs.reduce((h, q) => q.reduce((k, p) => Math.max(k, p[2]), h), -1e9)) : "") + (path.against > 200 ? ". " + far(path.against) + " goes the opposite way to these rides, so check for one-way streets." : tab === "rides" && whole ? ". Drag the ends of the profile to take just a part." : "");
   $("#fly").hidden = tab !== "rides"; const told = tab === "rides" && data.rides[chosen].story; $("#story").hidden = !told; $("#story").textContent = told || "";
-  $("#print-one").hidden = tab !== "rides" || !data.prints;
+  $("#print-one").hidden = tab !== "rides" || !data.prints; mark_(); stats();
   $("#get").textContent = whole ? "Download GPX" : "Download this part";
 }
 const drawn = segs => segs.map(s => s.map(p => [p[0], p[1]]));
@@ -188,16 +270,22 @@ function profile() {
   const shade = [svg("rect", { y: 0, height: floor, fill: "#fff", opacity: .72 }), svg("rect", { y: 0, height: floor, fill: "#fff", opacity: .72 })]; s.append(...shade);
   const lay = () => { shade[0].setAttribute("x", 0); shade[0].setAttribute("width", part[0] * W); shade[1].setAttribute("x", part[1] * W); shade[1].setAttribute("width", Math.max(0, (1 - part[1]) * W)); };
   lay();
-  const spot = f => { const q = at(f * end); here.setLatLng([q[0], q[1]]).addTo(map); };
+  const read = $("#read");
+  const spot = f => {
+    const q = at(f * end); here.setLatLng([q[0], q[1]]).addTo(map);
+    read.textContent = [far(q[3]) + " in", q[2] == null ? "" : high(q[2]), ...(tab === "rides" ? valuesAt(path.stats, f) : [])].filter(Boolean).join(", "); read.hidden = false;
+    read.style.left = Math.min(W - read.offsetWidth, Math.max(0, f * W - read.offsetWidth / 2)) + "px";
+  };
   box.onpointermove = e => { if (e.target.className !== "grip") spot(Math.min(1, Math.max(0, (e.clientX - box.getBoundingClientRect().left) / W))); };
-  box.onpointerleave = () => here.remove();
+  box.onpointerleave = () => { here.remove(); read.hidden = true; };
+  $("#trace").onpointermove = box.onpointermove; $("#trace").onpointerleave = box.onpointerleave; read.hidden = true;
   if (tab !== "rides") return;
   const least = Math.min(.5, 500 / end);
   for (const k of [0, 1]) {
     const g = el("button", { className: "grip", type: "button" }), said = () => { g.style.left = part[k] * W + "px"; g.setAttribute("aria-valuenow", Math.round(part[k] * 100)); g.setAttribute("aria-valuetext", far(part[k] * end)); };
     g.setAttribute("role", "slider"); g.setAttribute("aria-label", k ? "End of the part" : "Start of the part"); g.setAttribute("aria-valuemin", 0); g.setAttribute("aria-valuemax", 100);
     const set = f => { part[k] = k ? Math.min(1, Math.max(part[0] + least, f)) : Math.max(0, Math.min(part[1] - least, f)); said(); lay(); mark(); spot(part[k]); };
-    g.onpointerdown = e => { g.setPointerCapture(e.pointerId); const move = v => set((v.clientX - box.getBoundingClientRect().left) / W); g.onpointermove = move; g.onpointerup = g.onpointercancel = () => { g.onpointermove = null; here.remove(); }; };
+    g.onpointerdown = e => { g.setPointerCapture(e.pointerId); const move = v => set((v.clientX - box.getBoundingClientRect().left) / W); g.onpointermove = move; g.onpointerup = g.onpointercancel = () => { g.onpointermove = null; here.remove(); read.hidden = true; }; };
     g.onkeydown = e => { const v = { ArrowLeft: -.01, ArrowRight: .01, ArrowDown: -.01, ArrowUp: .01, PageUp: .1, PageDown: -.1 }[e.key]; if (v) { e.preventDefault(); set(part[k] + v); } };
     said(); box.append(g);
   }
@@ -219,7 +307,7 @@ $("#all").onclick = () => save(data.title, data.rides.map(r => ({ name: r.name, 
 /* ---------- 3D prints ---------- */
 let printPage = null;
 async function print3d(subject) {
-  try { printPage ||= await import("/print.js?v=10"); } catch { return alert("The 3D preview didn't load. Reload the page to try again."); }
+  try { printPage ||= await import("/print.js?v=11"); } catch { return alert("The 3D preview didn't load. Reload the page to try again."); }
   printPage.open(subject, { el, num, far, high, metric, the: c => c, day: () => "", country: data.country, config: { bed: [256, 256] }, picture: (id, small) => photo([id], small),
     shared: { print: base + "/print" + (draft ? "?draft" : ""), page: location.origin + base } });
 }
@@ -344,9 +432,10 @@ $("#back").onclick = () => add({ edge: stops[0].edge, d: stops[0].d });
 
 /* ---------- page ---------- */
 async function open(t) {
-  tab = t;
+  const was = tab; side = t; tab = t === "plan" ? "plan" : "rides";
   for (const b of document.querySelectorAll(".which button")) b.setAttribute("aria-pressed", String(b.dataset.tab === t));
-  $("#rides-tab").hidden = t !== "rides"; $("#plan-tab").hidden = t !== "plan"; $("#map").classList.toggle("planning", t === "plan");
+  $("#rides-tab").hidden = t !== "rides"; $("#plan-tab").hidden = t !== "plan"; $("#talk-tab").hidden = t !== "talk"; $("#sent").hidden = true; $("#map").classList.toggle("planning", t === "plan");
+  if (tab === "rides" && was === "rides") return talk();      // the map and the chosen ride stay as they are
   if (t === "plan") {
     chosen = null; turn++; path = null; rides.all.remove(); show();
     if (!net) try { await loadRoads(); } catch { net = null; return tell("The roads didn't load. Check your connection, then open this again."); }
@@ -361,15 +450,17 @@ function hash() { const m = location.hash.match(/^#ride-(\d+)$/), n = m ? +m[1] 
 for (const b of document.querySelectorAll(".which button")) b.onclick = () => { if (b.dataset.tab === "plan") history.replaceState(null, "", location.pathname + location.search); open(b.dataset.tab); };
 $("#order select").onchange = list;
 function words() {
-  $("#sum").textContent = num(data.rides.length) + (data.rides.length === 1 ? " ride, " : " rides, ") + (metric ? num(data.dist / 1000) + " km" : num(data.dist / 1609.344) + " mi") + " in total";
+  const time = data.rides.every(r => (r.stats || {}).speed) ? data.rides.reduce((s, r) => s + r.stats.speed.time, 0) : 0;
+  $("#sum").textContent = num(data.rides.length) + (data.rides.length === 1 ? " ride, " : " rides, ") + (metric ? num(data.dist / 1000) + " km" : num(data.dist / 1609.344) + " mi") + (time > 3600 ? " and " + num(time / 3600) + " hours of riding" : " in total");
   $("#units").textContent = metric ? "Use miles" : "Use kilometers";
 }
 $("#units").onclick = () => { metric = !metric; try { localStorage.setItem("units", metric ? "km" : "mi"); } catch {} words(); list(); if (path) show(); };
 addEventListener("hashchange", () => { if (tab === "rides") hash(); else if (/^#ride-/.test(location.hash)) open("rides"); });
-let wait; addEventListener("resize", () => { clearTimeout(wait); wait = setTimeout(() => { if (map) { map.invalidateSize({ animate: false }); if (path) profile(); } }, 150); });
+let wait; addEventListener("resize", () => { clearTimeout(wait); wait = setTimeout(() => { if (map) { map.invalidateSize({ animate: false }); if (path) { profile(); stats(); } } }, 150); });
 (async () => {
   try { data = await get("index.json"); } catch { $("#gone").hidden = false; return; }
   $("#app").hidden = false; $("#draft").hidden = !draft; $("h1:not(#gone h1)").textContent = data.title; document.title = data.title; $("#gaps").hidden = !data.gaps; $("#print-all").hidden = !data.prints; $("#about").hidden = !data.about; $("#about").textContent = data.about || "";
   $("#fly-all").textContent = data.rides.length > 1 ? "Ride along from the start" : "Ride along";
-  words(); list(); drawMap(); hash();
+  $('#order option[value="fast"]').hidden = !data.rides.some((_, n) => quick(n));
+  words(); list(); drawMap(); hash(); loadTalk();
 })();

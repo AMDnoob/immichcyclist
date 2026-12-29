@@ -9,7 +9,7 @@ SHARES = os.environ.get("SHARES_DIR", "/shares")
 FILE = os.path.join(SHARES, "riders.json")
 IDLE = 20 * 60                     # a rider's process stops after this long without use
 MOST = 9                           # Strava connects 10 people to an app before it wants to review it
-MAY = re.compile(r"/api/(config|sync|rides|rides/\d+|friends|print|words|photo/[0-9a-f-]{36}/(thumbnail|preview|video))")
+MAY = re.compile(r"/api/(config|sync|rides|rides/\d+(/places)?|friends|print|words|photo/[0-9a-f-]{36}/(thumbnail|preview|video))")
 lock, running = threading.Lock(), {}
 
 

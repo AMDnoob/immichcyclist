@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 import numpy as np
 import requests
 from PIL import Image, ImageOps
-import apple, copying, friends, landmarks, prints, riders, shares, stories
+import apple, comments, copying, friends, landmarks, prints, riders, shares, stories
 
 IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").strip().rstrip("/")
 IMMICH = IMMICH and IMMICH + "/api"                                       # empty when only Apple Photos is used
@@ -861,7 +861,7 @@ def add_pictures(token, scene, want, page=None):
     if not isinstance(p, dict) or p.get("style") not in ("print", "paper") or not p.get("ids"):
         return None
     ids, where = [str(x) for x in p["ids"]][:12], {}
-    scene.frame = (number_or(p.get("size"), 18, 70, 30), p["style"])
+    scene.frame, scene.facing = (number_or(p.get("size"), 18, 70, 30), p["style"]), "out" if p.get("facing") == "out" else "up"
     if page:
         where = {q["id"]: (q["lat"], q["lon"]) for r in page["rides"].values() for q in r["photos"] if q["id"] in ids}
     else:
@@ -1001,7 +1001,8 @@ def share_do(token, want):
                 with open(path, "wb") as f:
                     for chunk in r.iter_content(1 << 20):
                         f.write(chunk)
-        extra = {"about": stories.tidy("rides", want.get("about") or ""), "rides": said["rides"], "photos": said["photos"], "sound": bool(want.get("sound")), "video": video, "words": share_status(country)["words"]}
+        extra = {"about": stories.tidy("rides", want.get("about") or ""), "rides": said["rides"], "photos": said["photos"], "sound": bool(want.get("sound")), "video": video, "words": share_status(country)["words"],
+                 "stats": [k for k in shares.KINDS if k in (want.get("stats") or [])], "comments": bool(want.get("comments"))}
 
         def fetch(id):
             data = photo_of(token, id)
@@ -1145,11 +1146,11 @@ class Handler(BaseHTTPRequestHandler):
                 except requests.RequestException:
                     pass
             return self.send({}, extra=[("Set-Cookie", "immichcyclist=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
-        if RIDER and (self.path.startswith(("/share/", "/api/share", "/api/oauth")) or self.path == "/api/login"):
+        if RIDER and (self.path.startswith(("/share/", "/api/share", "/api/comments", "/api/oauth")) or self.path == "/api/login"):
             return self.send({"error": "not found"}, 404)
         if self.path in ("/api/riders", "/api/copy", "/api/strava/start", "/api/strava/leave") and not RIDER:
             return self.manage(body)
-        if self.path in ("/api/print", "/api/sync", "/api/words", "/api/friends", "/api/share"):
+        if self.path in ("/api/print", "/api/sync", "/api/words", "/api/friends", "/api/share", "/api/comments"):
             try:
                 who = guest(self.token())
             except requests.RequestException:
@@ -1161,6 +1162,11 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(rf"/share/({shares.ID})/print(\?draft)?", self.path)
         if m:
             return self.make_shared(m[1], bool(m[2]), body)
+        m = re.fullmatch(rf"/share/({shares.ID})/comment", self.path)
+        if m:
+            return self.comment(m[1], body)
+        if self.path == "/api/comments":
+            return self.comments(body)
         if self.path == "/api/share":
             return self.share(body)
         if self.path == "/api/sync":
@@ -1376,6 +1382,9 @@ class Handler(BaseHTTPRequestHandler):
             draft = False
         if name and name.endswith(".mp4"):
             return self.film(shares.page(id, name, draft, True))
+        if name == "comments.json":
+            said = comments.public(id, draft)
+            return self.send({"error": "not found"}, 404) if said is None else self.send({"comments": said, "draft": draft}, extra=[("Cache-Control", "no-store")])
         data = shares.page(id, name or "index.json", draft)
         if name:
             if not data:
@@ -1389,6 +1398,44 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             text = text.replace("<title>Shared rides</title>", f"<title>{html.escape(json.loads(gzip.decompress(data))['title'])}</title>")
         self.send(text.encode(), 200 if data else 404, "text/html; charset=utf-8", [("Cache-Control", "no-cache"), ("Referrer-Policy", "strict-origin-when-cross-origin")])
+
+    def comment(self, id, body):
+        """A visitor's comment on a shared page. No sign-in, so it's short, limited, and waits for the owner."""
+        try:
+            if "application/json" not in self.headers.get("Content-Type", "") or len(body) > 12000 or self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+                return self.send({"error": "not found"}, 404)
+            want = json.loads(body)
+            if not isinstance(want, dict):
+                raise ValueError
+            comments.add(id, want, self.visitor())
+            self.send({})
+        except comments.CommentError as e:
+            self.send({"error": str(e)}, 422)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            self.send({"error": "That comment couldn't be sent. Reload the page and try again."}, 400)
+        except OSError as e:
+            print("comments:", type(e).__name__, e, flush=True)
+            self.send({"error": "Comments can't be saved right now. Try again later."}, 503)
+
+    def comments(self, body=None):
+        """For the owner: reading, approving, deleting and answering."""
+        try:
+            if body is not None:
+                if "application/json" not in self.headers.get("Content-Type", ""):
+                    return self.send({"error": "not found"}, 404)
+                if not allowed(self.token()):
+                    return self.send({"error": "sign in"}, 401)
+                want = json.loads(body)
+                comments.change(str(want["country"]), str(want["id"]), want["do"], want.get("text"))
+            self.send(comments.listed({r["id"]: r["name"] for r in rides_sorted()}), extra=[("Cache-Control", "no-store")])
+        except comments.CommentError as e:
+            self.send({"error": str(e)}, 422)
+        except StopIteration:
+            self.send({"error": "That comment isn't there anymore."}, 404)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.send({"error": "That didn't work. Close this and try again."}, 400)
+        except requests.RequestException:
+            self.send({"error": "Immich isn't answering. Check that it's running."}, 502)
 
     def film(self, path):
         """A clip, or the part of it the browser asks for. Phones won't play video without that."""
@@ -1547,7 +1594,7 @@ class Handler(BaseHTTPRequestHandler):
             if not path.startswith("/api/"):
                 return self.static("index.html" if path == "/" else path.lstrip("/"))
             token = self.token()
-            if RIDER and path.startswith("/api/share"):
+            if RIDER and path.startswith(("/api/share", "/api/comments")):
                 return self.send({"error": "not found"}, 404)
             who = guest(token)
             if path == "/api/me":
@@ -1573,9 +1620,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(everyone(token))
             if path == "/api/share":
                 return self.send(share_status(parse_qs(urlsplit(self.path).query).get("country", [""])[0]))
+            if path == "/api/comments":
+                return self.comments()
             if path == "/api/share/photos":
                 q = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
                 return self.send({k: [[p["id"], int(p["video"])] for p in v] for k, v in ride_photos(token, q.get("country", [""])[0], "every" in q).items()})
+            m = re.fullmatch(r"/api/rides/(\d+)/places", path)
+            if m:                                                              # names for Ride along, from OpenStreetMap
+                t = load_track(int(m[1])) if any(r["id"] == int(m[1]) for r in rides_sorted()) else None
+                P, A = (t or {}).get("p") or [], (t or {}).get("a") or []
+                return self.send(landmarks.along([[[*q, A[i] if len(A) == len(P) and A[i] is not None else math.nan] for i, q in enumerate(P)]]))
             m = re.fullmatch(r"/api/rides/(\d+)", path)
             if m:
                 d = ride_detail(token, int(m[1]))
@@ -1596,7 +1650,7 @@ class Handler(BaseHTTPRequestHandler):
         with open(full, "rb") as f:
             body = f.read()
         ext = os.path.splitext(full)[1]
-        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js", "print.css", "share.html", "share.js", "sharing.js", "along.js", "along.css", "settings.js") else "max-age=604800")])
+        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js", "print.css", "share.html", "share.js", "sharing.js", "along.js", "along.css", "settings.js", "comments.js") else "max-age=604800")])
 
     def media(self, token, id, size):
         if apple.find(id):
