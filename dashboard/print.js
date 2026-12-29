@@ -1,9 +1,10 @@
 // The 3D print page: choices on the right, a model you can turn on the left.
 import * as THREE from "/three/three.module.js";
 
-let opener_ = null, box = null, scene, camera, renderer, model, tools, subject, latest = 0, wait, turn = { a: -.5, b: .85, far: 330 }, setup = {};
-// Filaments by slot for each kind of print. 5 to 8 are the route and title pieces, 9 the lakes and 10 to 13 the days. Each group has a file of its own.
-const glue = { 5: "#e2622a", 6: "#2b2b2b", 7: "#f1eee6", 8: "#b3202a", 9: "#3f86c4", 10: "#e2622a", 11: "#f2b632", 12: "#8a3ffc", 13: "#d6336c" }, sets = {
+let opener_ = null, box = null, scene, camera, renderer, model, tools, subject, latest = 0, wait, turn = { a: -.5, b: .85, far: 330 }, setup = {}, chosen = new Set(), albums = null;
+const MOST = 12;                          // picture frames on one print
+// Filaments by slot for each kind of print. 5 to 8 are the route and title pieces, 9 the lakes, 10 to 13 the days and 14 to 17 the four tones of printed pictures. Each group has a file of its own.
+const glue = { 5: "#e2622a", 6: "#2b2b2b", 7: "#f1eee6", 8: "#b3202a", 9: "#3f86c4", 10: "#e2622a", 11: "#f2b632", 12: "#8a3ffc", 13: "#d6336c", 14: "#2b2b2b", 15: "#6b4a35", 16: "#c3a27c", 17: "#f1eee6" }, sets = {
   plain: { 1: "#2f5f8a", 2: "#84a35c", 3: "#e2622a", 4: "#ffffff" },
   land: { 1: "#5f8f4a", 2: "#c8a877", 3: "#7a5743", 4: "#f1eee6", ...glue },
   sea: { 1: "#2f5f8a", 2: "#5f8f4a", 3: "#c8a877", 4: "#f1eee6", ...glue } };
@@ -23,7 +24,7 @@ const keys = e => { if (e.key === "Escape") { e.stopImmediatePropagation(); clos
 export function open(what, helpers) {
   close();
   opener_ = document.activeElement;
-  subject = what; tools = helpers;
+  subject = what; tools = helpers; chosen = new Set(); albums = null;
   setup = tools.config || {};
   const { el, num, far, high, day } = tools, r = subject.ride, land = subject.kind === "ride" && !r.type.startsWith("Virtual");
   const canProfile = subject.kind === "ride" && r.points.length > 1 && r.points[0][1] != null;
@@ -75,6 +76,9 @@ export function open(what, helpers) {
     tick("water", "Lakes and rivers", true), tick("flags", subject.kind === "ride" ? "Flags on the passes and the high point" : "Flags on the passes along the way", true), tick("qr", "QR code tag", false),
     group("qr", el("label", {}, el("span", { className: "name", textContent: "Address it opens" }), el("input", { type: "url", name: "address", maxLength: 190, placeholder: "https://", value: "" })),
       el("p", { className: "small", id: "qr-note" }))));
+  form.append(el("fieldset", { className: "map glued", id: "frames", hidden: true }, el("legend", { textContent: "Picture frames" }),
+    pick("frames", "none", "None", true), pick("frames", "print", "Your photos, printed in four tones", false), pick("frames", "paper", "Frames for paper photos", false),
+    group("pictures", el("p", { className: "small", id: "frames-say" }), size("psize", "Picture width", 18, 70, 30), el("div", { id: "album" }))));
   form.append(el("fieldset", { className: "map" }, el("legend", { textContent: "Mounting" }),
     pick("mount", "none", "None", true), pick("mount", "magnets", "Holes for magnets underneath", false), pick("mount", "wall", "Slots for hanging on screws", false),
     group("magnets", size("magnet", "Magnet diameter", 2, 15, saved("magnet", 6)), size("deep", "Magnet thickness", .5, 6, saved("deep", 3)))));
@@ -118,7 +122,7 @@ export function open(what, helpers) {
   box = el("div", { id: "print" }, el("div", { id: "view" }, canvas, el("div", { id: "state", role: "status" }), el("p", {})), form);
   box.setAttribute("role", "dialog"); box.setAttribute("aria-modal", "true"); box.setAttribute("aria-label", "Make a 3D print");
   document.body.append(box);
-  show();
+  show(); findAlbums();
 
   renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
   scene = new THREE.Scene();
@@ -132,6 +136,41 @@ export function open(what, helpers) {
   preview();
 }
 
+// The photos that can go in frames: [{ name, ids }]
+async function findAlbums() {
+  const mine = box, list = p => p.filter(x => !x.video).map(x => x.id);
+  if (subject.kind === "ride") albums = [{ name: subject.ride.name, ids: tools.shared ? subject.ride.photos.filter(p => !(p[6] || {}).v).map(p => p[0]) : list(subject.ride.photos) }];
+  else if (tools.shared) albums = subject.rides.map(r => ({ name: r.name, ids: (r.photos || []).filter(p => !(p[6] || {}).v).map(p => p[0]) }));
+  else {
+    const all = await fetch("/api/share/photos?every&country=" + encodeURIComponent(subject.country)).then(x => x.ok ? x.json() : {}).catch(() => ({}));
+    if (box !== mine) return;
+    albums = subject.rides.map(r => ({ name: r.name, ids: (all[r.id] || []).filter(p => !p[1]).map(p => p[0]) }));
+  }
+  albums = albums.filter(a => a.ids.length);
+  box.querySelector("#frames").hidden = !albums.length;
+  show();
+}
+function suggest() {                       // a few to start with, spread over the ride or the rides
+  if (albums.length === 1) { const p = albums[0].ids, n = Math.min(4, p.length); for (let k = 0; k < n; k++) chosen.add(p[Math.floor((k + .5) * p.length / n)]); }
+  else for (const a of albums.slice(0, 6)) chosen.add(a.ids[a.ids.length >> 1]);
+  album();
+}
+function album() {
+  const { el, num } = tools, say = el("span", { className: "quiet" }), count = () => { say.textContent = num(chosen.size) + " chosen, up to " + MOST; };
+  count();
+  box.querySelector("#album").replaceChildren(el("div", { className: "row" }, el("span", { className: "name", textContent: "Photos" }), say), ...albums.map(a => {
+    const grid = el("div", { className: "grid" }), d = el("details", {}, el("summary", { textContent: a.name }), grid);
+    const fill = () => { if (!grid.children.length) a.ids.forEach((id, k) => grid.append(el("label", {}, el("input", { type: "checkbox", checked: chosen.has(id), onchange: e => {
+      e.stopPropagation();
+      if (e.target.checked && chosen.size >= MOST) { e.target.checked = false; return; }
+      e.target.checked ? chosen.add(id) : chosen.delete(id); count(); clearTimeout(wait); wait = setTimeout(preview, 700);
+    } }), el("img", { src: tools.picture(id, true), alt: "Photo " + (k + 1) + " from " + a.name, loading: "lazy" })))); };
+    d.ontoggle = () => { if (d.open) fill(); };
+    if (albums.length === 1) { d.open = true; fill(); }
+    return d;
+  }));
+}
+
 // Shows only the boxes that matter for the chosen kind of print
 function show() {
   const f = box.querySelector("form"), flat = f.elements.style && f.elements.style.value === "profile", tiles = !flat && f.elements.layout.value !== "one";
@@ -143,6 +182,11 @@ function show() {
   for (const x of f.querySelectorAll(".glued")) x.hidden = flat || !glued;
   f.querySelector(".steep").hidden = e.route.value !== "steep";
   f.querySelector("div.qr").hidden = !e.qr.checked;
+  const kind = e.frames.value; f.querySelector(".pictures").hidden = kind === "none";
+  if (albums && !albums.length) f.querySelector("#frames").hidden = true;
+  f.querySelector("#frames-say").textContent = kind === "paper" ? "Each frame stands where the photo was taken. The download includes a PDF with your photos at the right size, to print, cut out and glue in. This looks sharpest."
+    : "Each picture stands where the photo was taken. It's made of four filaments, so you'll see shapes and shadows rather than fine detail. Photos with one clear subject work best.";
+  if (kind !== "none" && !chosen.size && albums) suggest();
   f.querySelector(".magnets").hidden = e.mount.value !== "magnets";
   f.elements.long.disabled = !!(f.elements.width.value || f.elements.depth.value);
 }
@@ -153,7 +197,7 @@ function choices(form_) {
     title: v.title, detail: v.detail, photos: !!v.photos, form: form_, layout: v.layout, tile: v.tile, keys: !!v.keys, long: v.long,
     width: flat ? v.pwidth : v.width, depth: v.depth, hill: v.hill, base: v.base, height: v.height, thick: v.thick, bedx: v.bedx, bedy: v.bedy,
     color: v.color, smooth: !!v.smooth, route: v.route, limit: v.limit, water: !!v.water, flags: !!v.flags, qr: !!v.qr && (form_ !== "preview" || /^https?:\/\/\S{3,}$/.test(v.address)), address: v.address, metric: tools.metric,
-    mount: v.mount, magnet: v.magnet, deep: v.deep, gap: v.gap, colors: Array.from({ length: 13 }, (_, k) => tints[k + 1] || "#ffffff") };
+    mount: v.mount, magnet: v.magnet, deep: v.deep, gap: v.gap, pictures: v.frames !== "none" && chosen.size ? { style: v.frames, size: v.psize, ids: [...chosen] } : null, colors: Array.from({ length: 17 }, (_, k) => tints[k + 1] || "#ffffff") };
 }
 
 async function ask(form_, kind) {
@@ -194,6 +238,18 @@ async function preview() {
   if (!stands) model.rotation.x = -Math.PI / 2;
   model.userData = { key: stands + "", span: Math.hypot(w, h + (head.tiles ? 70 : 0) + (head.parts.some(p => p.name === "QR code") ? 80 : 0)) };
   if (before !== model.userData.key) turn = stands ? { a: -.35, b: .18, far: 0 } : { a: -.45, b: .8, far: 0 };
+  if (head.frames === "paper") for (const p of head.pictures) {                // show the photos in their frames
+    const [a, b] = p.size, m = new THREE.Mesh(new THREE.PlaneGeometry(a, b), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    m.position.set(p.at[0] + a / 2 - left - w / 2, p.at[1] - .1 - front - h / 2, p.at[2] + b / 2); m.rotation.x = Math.PI / 2;
+    const now = model;
+    new THREE.TextureLoader().load(tools.picture(p.key), t => {
+      if (now !== model) return t.dispose();
+      const k = t.image.width / t.image.height / (a / b); t.colorSpace = THREE.SRGBColorSpace;
+      if (k > 1) { t.repeat.set(1 / k, 1); t.offset.set((1 - 1 / k) / 2, 0); } else { t.repeat.set(1, k); t.offset.set(0, (1 - k) / 2); }
+      m.material.map = t; m.material.needsUpdate = true; draw();
+    });
+    model.add(m);
+  }
   for (const [text, x, y, z_] of head.labels) model.add(tag(text, x - left - w / 2, y - front - h / 2, z_ + 4, head));
   scene.add(model);
   slots(head.parts, head.glue);
@@ -205,6 +261,7 @@ async function preview() {
   if (head.rides && choices().area === "rides") text += ` Shows ${tools.num(head.rides)} of ${tools.shared ? "these" : "your"} rides.`;
   const want = choices();
   if (want.route === "steep" && head.steep === 0) text += ` No climb here is ${want.limit || 6}% or more for long enough to show. Try a lower number.`;
+  if (head.unhung) text += ` ${head.unhung === 1 ? "One picture is" : head.unhung + " pictures are"} left out, because ${head.unhung === 1 ? "it" : "they"} didn't fit or didn't load. Try a smaller size, a bigger map or other photos.`;
   if (head.missing) text += " The lakes, rivers and passes couldn't be loaded, so they aren't shown.";
   if (w / Math.max(1, choices().title.length) < 4) text += " A shorter title would print bigger and clearer.";
   const f = box.querySelector("form").elements;
@@ -266,12 +323,12 @@ function slots(parts, glued) {
   for (const p of parts) if (!(by.get(p.slot) || []).includes(p.name)) by.set(p.slot, [...(by.get(p.slot) || []), p.name]);
   const row = ([slot, names]) => el("label", { className: "slot" },
     el("input", { type: "color", value: tints[slot], oninput: e => { tints[slot] = e.target.value; try { localStorage.setItem("tint-sets", JSON.stringify(sets)); } catch {} for (const m of model ? model.children : []) if (m.userData.slot === slot) m.material.color.set(tints[slot]); draw(); } }),
-    slot > 9 ? names[0] : names.join(", ").replace(/, ([A-Z])(?=[a-z])/g, (_, c) => ", " + c.toLowerCase()), el("span", { className: "quiet", textContent: "Slot " + (slot > 9 ? slot - 9 : slot > 8 ? 1 : slot > 4 ? slot - 4 : slot) }));
+    slot > 9 && slot < 14 ? names[0] : names.join(", ").replace(/, ([A-Z])(?=[a-z])/g, (_, c) => ", " + c.toLowerCase()), el("span", { className: "quiet", textContent: "Slot " + (slot > 13 ? slot - 13 : slot > 9 ? slot - 9 : slot > 8 ? 1 : slot > 4 ? slot - 4 : slot) }));
   // Days share four colors, so their names are too many to list
-  for (const [slot, names] of by) if (slot > 9) by.set(slot, [tools.shared ? (names.length > 2 ? names.slice(0, 2).join("; ") + `; and ${names.length - 2} more` : names.join("; ")) : names.length > 3 ? names.map(x => x.split(",")[0].replace("Day ", "")).join(", ").replace(/^/, "Days ") : names.join("; ")]);
+  for (const [slot, names] of by) if (slot > 9 && slot < 14) by.set(slot, [tools.shared ? (names.length > 2 ? names.slice(0, 2).join("; ") + `; and ${names.length - 2} more` : names.join("; ")) : names.length > 3 ? names.map(x => x.split(",")[0].replace("Day ", "")).join(", ").replace(/^/, "Days ") : names.join("; ")]);
   const all = [...by].sort((a, b) => a[0] - b[0]), part = (low, high, title) => { const some = all.filter(x => x[0] >= low && x[0] <= high); return some.length ? [el("span", { className: "name also", textContent: title }), ...some.map(row)] : []; };
   f.replaceChildren(el("legend", { textContent: glued ? "Filament for the terrain" : "Filament" }), ...all.filter(x => x[0] <= 4).map(row),
-    ...part(10, 13, tools.shared ? "Filament for the rides" : "Filament for the days"), ...part(5, 8, glued && by.has(10) ? "Filament for the title" + ([...by.values()].flat().includes("Flags") ? " and flags" : "") : "Filament for the route and title"), ...part(9, 9, "Filament for the lakes"));
+    ...part(10, 13, tools.shared ? "Filament for the rides" : "Filament for the days"), ...part(5, 8, glued && by.has(10) ? "Filament for the title" + ([...by.values()].flat().includes("Flags") ? " and flags" : "") : "Filament for the route and title"), ...part(9, 9, "Filament for the lakes"), ...part(14, 17, "Filament for the pictures"));
 }
 
 async function save(form_, kind) {
@@ -290,7 +347,7 @@ async function save(form_, kind) {
 
 function clear() {
   if (!model) return;
-  model.traverse(m => { if (m.isSprite) m.material.map.dispose(); else if (m.geometry) m.geometry.dispose(); if (m.material) m.material.dispose(); });
+  model.traverse(m => { if (m.material && m.material.map) m.material.map.dispose(); if (m.geometry && !m.isSprite) m.geometry.dispose(); if (m.material) m.material.dispose(); });
   scene.remove(model); model = null;
 }
 

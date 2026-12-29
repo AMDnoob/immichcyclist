@@ -2,10 +2,12 @@
 
 A dashboard that pulls your rides from Strava and shows them on a map with the matching photos from [Immich](https://immich.app).
 
+- **Ride along.** Fly over the real landscape along your route, in 3D, stopping at your photos and clips on the way. Visitors to your public pages can do it too, one day after another.
+- **Your words.** Write a story for each ride, and captions for photos.
 - **Stage profiles.** Each ride gets an elevation profile with your photos pinned where you took them. Move along it to follow the ride, or play the photos in order.
 - **Ride statistics.** Speed, power, heart rate, cadence and temperature, whatever your ride has on Strava. Each gets its own chart under the profile, colors the route on the map, and shows its averages and highs. With a power meter you also get your best 5 seconds to 1 hour. Only you see these: they're never on public pages.
 - **All your rides on one map**, with search and grouping by year or country.
-- **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Terrain comes in four colors, with the route, lakes, pass flags and a title plaque to glue in. Downloads are 3MF files with the colors set, or one-color STL files.
+- **3D prints.** Turn a ride into a relief map or a stage profile plaque, or print a whole country with every ride on it. Set the size you want, or split a big map into hexagon or square tiles over several plates. Terrain comes in four colors, with the route, lakes, pass flags, small picture frames and a title plaque to glue in. Downloads are 3MF files with the colors set, or one-color STL files.
 - **Friends.** Rides are tagged with the people Immich recognizes in their photos. Add or remove friends yourself, and filter rides by who was there.
 - **Public country pages.** Share a country's rides with a link. Other riders can download routes as GPX, take just a part, or plan a new route on the roads you've ridden.
 - **Locations for camera photos.** Photos without GPS get one from your position on the ride at that moment. Photos that already have a location are never changed.
@@ -55,6 +57,11 @@ Open a ride, or pick a country, and choose **Make a 3D print**. The 3MF file kee
 
 **Lakes, rivers and flags.** Lakes are flat pieces that sit level with the shore, and rivers are grooves. Small flags stand in holes beside the route, with the name and height of each pass you rode over. Maps wider than 600 km show only the world's larger lakes and rivers, and no passes.
 
+**Picture frames.** Up to 12 small frames stand on the map where the photos were taken. Pick the photos yourself, or keep the suggested ones. They come in two kinds:
+
+- *Printed in four tones:* the photo itself, in four filaments. You'll see shapes and shadows rather than fine detail, so photos with one clear subject work best.
+- *Frames for paper photos:* empty frames, plus a PDF with your photos at the right size to print, cut out and glue in. Print it at 100%. The number in each frame matches the PDF.
+
 **QR code tag.** A small tag that opens a web address. It fills in the country's public page if you've shared one. Print it light with dark squares, or phones may not read it.
 
 **Mounting.** Holes underneath for magnets of the size you enter, or slots that slide down onto screws with heads up to 8.5 mm wide and shafts up to 4 mm. Both make the plate thicker where they need to.
@@ -87,16 +94,26 @@ Nothing is public until you publish. What a page leaves out:
 - The area around each ride's start and finish, at least 500 meters unless you change it.
 - At least 1 kilometer around any place where your rides start or finish five times or more, on every ride. The hidden circles are off-center, so they don't point at your door.
 - Dates, times, speeds, heart rate and Strava links.
-- Photos, unless you choose them. Chosen photos are saved as new files without a date, place or camera, and any taken in the hidden areas are left out. Videos can't be shared.
+- Photos and video clips, unless you choose them. They're saved as new files without the date, place or camera details of the originals, and any taken in the hidden areas are left out. The map does show where along the route each one was taken.
 - Rides that aren't public on Strava, unless you tick them yourself.
 
 Visitors can also make 3D prints of the rides, unless you untick it. Those prints use only what's on the page, never your printer's settings or the hidden parts. Your computer makes them one at a time, with a limit for each visitor.
+
+Clips are cut to one minute and made smaller, up to 150 on a page. Untick **Keep the sound in clips** if people say things that shouldn't be public. The page also shows heights, and the temperature if your ride files have it.
 
 Check the preview anyway. A place you started from fewer than five times is only hidden on the rides that started or finished there. Set `DASHBOARD_PUBLIC_URL` in `.env` to your dashboard's web address, so the links you copy work for other people.
 
 **Stop sharing** removes the page and its link, but can't recall files people already downloaded.
 
 The route planner joins rides wherever they come within about 18 meters, so it can mistake a bridge for a junction. It only knows roads you've ridden, not closures or one-way rules.
+
+## Ride along, stories and captions
+
+**Ride along** is on every ride page, and on public pages. Everything with a caption gets a stop, then clips and photos spread along the way, up to about 22. Click the profile to jump, or use the arrow keys and the space bar.
+
+Choose **Write about this day** on a ride to add its story, and **Add a caption** under a photo. Only you see them until you share the ride: then its story, and the captions of the photos you picked, are on the public page the next time you publish it. They're kept in `shares/stories.json`.
+
+The landscape comes from [Mapterhorn](https://mapterhorn.com) (heights) and [EOxCloudless](https://cloudless.eox.at) (satellite pictures). The browser loads both directly, so those services see roughly which area is being viewed. The satellite pictures are free for non-commercial use only. If you make money with your pages, you need a license from EOX or another source in `dashboard/along.js`.
 
 ## Friends
 
@@ -110,4 +127,4 @@ Your routes can show where you live. Only the Immich user whose API key is in `u
 
 ## Credits
 
-Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors. Country outlines, and lakes and rivers on large maps, from [Natural Earth](https://www.naturalearthdata.com). Terrain [© Mapterhorn](https://mapterhorn.com/attribution), or from [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), which combines [many public sources](https://github.com/tilezen/joerd/blob/master/docs/attribution.md). Maps drawn with [Leaflet](https://leafletjs.com), 3D previews with [three.js](https://threejs.org). Not affiliated with Strava or Immich.
+Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors. Country outlines, and lakes and rivers on large maps, from [Natural Earth](https://www.naturalearthdata.com). Terrain [© Mapterhorn](https://mapterhorn.com/attribution), or from [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), which combines [many public sources](https://github.com/tilezen/joerd/blob/master/docs/attribution.md). Satellite pictures: [EOxCloudless](https://cloudless.eox.at) by [EOX IT Services GmbH](https://eox.at) (contains modified Copernicus Sentinel data 2024), [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Maps drawn with [Leaflet](https://leafletjs.com), Ride along with [MapLibre](https://maplibre.org), 3D previews with [three.js](https://threejs.org). Clips made with [FFmpeg](https://ffmpeg.org). Not affiliated with Strava or Immich.

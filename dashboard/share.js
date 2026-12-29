@@ -47,22 +47,29 @@ function dots() {
   data.rides.forEach((r, n) => { if (chosen == null || chosen === n) shots(n).forEach((p, k) => L.circleMarker([p[1], p[2]], { radius: chosen == null ? 5 : 7, color: "#14304a", weight: 2, fillColor: "#fff", fillOpacity: 1 }).on("click", e => { L.DomEvent.stop(e); look(n, k); }).addTo(pins)); });
   pins.addTo(map).bringToFront();
 }
-const shots = n => data.rides[n].photos || [];     // [[name, lat, lon, meters along, width, height]]
+const shots = n => data.rides[n].photos || [];     // [[name, lat, lon, meters along, width, height, { c: caption, h: altitude, t: temperature, v: seconds, for a clip }]]
 const photo = (p, small) => `${base}/p/${p[0]}${small ? "s" : ""}.jpg${draft ? "?draft" : ""}`;
+const film = p => (p[6] || {}).v ? `${base}/p/${p[0]}.mp4${draft ? "?draft" : ""}` : null;
+const warm = t => num(metric ? t : t * 1.8 + 32) + (metric ? " °C" : " °F");
+const facts = p => { const m = p[6] || {}; return [far(p[3]) + " in", m.h == null ? "" : "at " + high(m.h), m.t == null ? "" : warm(m.t)].filter(Boolean).join(", "); };
+const things = P => { const v = P.filter(film).length, n = P.length - v; return [n ? num(n) + (n === 1 ? " photo" : " photos") : "", v ? num(v) + (v === 1 ? " clip" : " clips") : ""].filter(Boolean).join(" and "); };
 
 /* ---------- photos ---------- */
 let seen = null;                           // { n, k }: the photo being looked at
 function strip() {
   const box = $("#strip"), P = chosen == null || tab !== "rides" ? [] : shots(chosen);
   box.hidden = !P.length;
-  box.replaceChildren(...P.map((p, k) => el("button", { type: "button", onclick: () => look(chosen, k), onmouseenter: () => here.setLatLng([p[1], p[2]]).addTo(map), onmouseleave: () => here.remove() }, el("img", { src: photo(p, true), alt: "Photo " + (k + 1) + " of " + P.length, loading: "lazy" }))));
+  box.replaceChildren(...P.map((p, k) => el("button", { type: "button", onclick: () => look(chosen, k), onmouseenter: () => here.setLatLng([p[1], p[2]]).addTo(map), onmouseleave: () => here.remove() }, el("img", { src: photo(p, true), alt: (p[6] || {}).c || (film(p) ? "Clip " : "Photo ") + (k + 1) + " of " + P.length, loading: "lazy" }), film(p) ? el("span", { textContent: "Clip" }) : "")));
   box.scrollLeft = 0;
 }
 function look(n, k) {
   const P = shots(n), p = P[k], box = $("#look"), im = $("#look img");
   seen = { n, k };
-  im.width = p[4]; im.height = p[5]; im.src = photo(p); im.alt = "Photo " + (k + 1) + " of " + P.length + " from " + data.rides[n].name;
-  $("#look p").textContent = data.rides[n].name + ", " + far(p[3]) + " in";
+  const v = $("#look video"), clip = film(p), own = (p[6] || {}).c;
+  im.hidden = !!clip; v.hidden = !clip; v.pause();
+  for (const e of [im, v]) { e.width = p[4]; e.height = p[5]; }
+  if (clip) { v.poster = photo(p); v.src = clip; v.play().catch(() => {}); } else { v.removeAttribute("src"); im.src = photo(p); im.alt = own || "Photo " + (k + 1) + " of " + P.length + " from " + data.rides[n].name; }
+  $("#look p").replaceChildren(own ? el("strong", { textContent: own }) : "", el("span", { textContent: data.rides[n].name + ", " + facts(p) }));
   $("#prev").disabled = !k; $("#next").disabled = k === P.length - 1;
   for (const q of [P[k + 1], P[k - 1]]) if (q) new Image().src = photo(q);
   if (!box.open) box.showModal();
@@ -70,8 +77,8 @@ function look(n, k) {
 const step = d => { if (seen && shots(seen.n)[seen.k + d]) look(seen.n, seen.k + d); };
 $("#prev").onclick = () => step(-1); $("#next").onclick = () => step(1); $("#shut").onclick = () => $("#look").close();
 $("#look").onclick = e => { if (e.target === e.currentTarget) e.target.close(); };
-$("#look").onkeydown = e => { const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (d) { e.preventDefault(); step(d); } };
-$("#look").onclose = () => { seen = null; };
+$("#look").onkeydown = e => { if (e.target.tagName === "VIDEO") return; const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (d) { e.preventDefault(); step(d); } };
+$("#look").onclose = () => { seen = null; $("#look video").pause(); };
 
 function fit(layer) { const b = layer.getBounds(); if (b.isValid()) map.fitBounds(b, { padding: [30, 30], animate: false }); }
 
@@ -81,11 +88,33 @@ function list() {
   order.sort((a, b) => by === "name" ? R[a].name.localeCompare(R[b].name) : by === "short" ? R[a].dist - R[b].dist : R[b][by] - R[a][by]);
   $("#rides").replaceChildren(...order.map(n => {
     const b = el("button", { onclick: () => { location.hash = "ride-" + (n + 1); } }, shots(n).length ? el("img", { src: photo(shots(n)[shots(n).length >> 1], true), alt: "", loading: "lazy" }) : "",
-      el("strong", { textContent: R[n].name }), el("span", { textContent: far(R[n].dist) + (R[n].climb ? ", " + high(R[n].climb) + " of climbing" : "") + (shots(n).length ? ", " + num(shots(n).length) + (shots(n).length === 1 ? " photo" : " photos") : "") }));
+      el("strong", { textContent: R[n].name }), el("span", { textContent: far(R[n].dist) + (R[n].climb ? ", " + high(R[n].climb) + " of climbing" : "") + (shots(n).length ? ", " + things(shots(n)) : "") }));
     if (n === chosen) b.setAttribute("aria-current", "true");
     return el("li", {}, b);
   }));
 }
+
+function unfold(d) {
+  const points = []; let m = 0;
+  d.pieces.forEach((p, k) => line(p.line).forEach((q, i, a) => { if (i) m += meters(a[i - 1], q); points.push([q[0], q[1], p.alt ? p.alt[i] : null, m, k]); }));
+  return points;
+}
+
+/* ---------- Ride along ---------- */
+let along = null, setting = false;
+async function fly(n) {
+  if (setting) return; setting = true;
+  try {
+    along ||= await import("/along.js?v=1");
+    const r = data.rides[n], points = unfold(await get("r/" + n + ".json"));
+    if (points.length < 2) return;
+    history.replaceState(null, "", "#ride-" + (n + 1)); if (tab === "rides") pick(n);
+    along.open({ name: r.name, story: r.story, points, shots: shots(n).map(p => ({ id: p[0], src: photo(p), small: photo(p, true), film: film(p), d: p[3], lat: p[1], lon: p[2], w: p[4], h: p[5], caption: (p[6] || {}).c, facts: facts(p) })) },
+      { el, far, high, next: n ? { name: data.rides[n - 1].name, go: () => fly(n - 1) } : null });      // the latest ride comes first in the list
+  } catch { alert("Ride along didn't load. Check your connection and try again."); } finally { setting = false; }
+}
+$("#fly-all").onclick = () => fly(data.rides.length - 1);
+$("#fly").onclick = () => fly(chosen);
 
 async function pick(n) {
   chosen = n; list(); path = null; const mine = ++turn;
@@ -93,9 +122,7 @@ async function pick(n) {
   if (n == null) return show();
   let d; try { d = await get("r/" + n + ".json"); } catch { return; }
   if (mine !== turn || tab !== "rides") return;
-  const points = []; let m = 0;
-  d.pieces.forEach((p, k) => line(p.line).forEach((q, i, a) => { if (i) m += meters(a[i - 1], q); points.push([q[0], q[1], p.alt ? p.alt[i] : null, m, k]); }));
-  path = { name: data.rides[n].name, points }; part = [0, 1];
+  path = { name: data.rides[n].name, points: unfold(d) }; part = [0, 1];
   show(); fit(picked);
   if (innerWidth <= 800) scrollTo({ top: 0 });
 }
@@ -137,6 +164,7 @@ function mark() {
   L.polyline(drawn(segs), { color: "#d6006c", weight: 5, opacity: 1, interactive: false }).addTo(picked);
   $("#foot h2").textContent = path.name;
   $("#facts").textContent = (whole ? "" : "Chosen part: ") + far(d) + (up >= 1 ? ", " + high(up) + " of climbing, highest point " + high(segs.reduce((h, q) => q.reduce((k, p) => Math.max(k, p[2]), h), -1e9)) : "") + (path.against > 200 ? ". " + far(path.against) + " goes the opposite way to these rides, so check for one-way streets." : tab === "rides" && whole ? ". Drag the ends of the profile to take just a part." : "");
+  $("#fly").hidden = tab !== "rides"; const told = tab === "rides" && data.rides[chosen].story; $("#story").hidden = !told; $("#story").textContent = told || "";
   $("#print-one").hidden = tab !== "rides" || !data.prints;
   $("#get").textContent = whole ? "Download GPX" : "Download this part";
 }
@@ -191,8 +219,8 @@ $("#all").onclick = () => save(data.title, data.rides.map(r => ({ name: r.name, 
 /* ---------- 3D prints ---------- */
 let printPage = null;
 async function print3d(subject) {
-  try { printPage ||= await import("/print.js?v=9"); } catch { return alert("The 3D preview didn't load. Reload the page to try again."); }
-  printPage.open(subject, { el, num, far, high, metric, the: c => c, day: () => "", country: data.country, config: { bed: [256, 256] },
+  try { printPage ||= await import("/print.js?v=10"); } catch { return alert("The 3D preview didn't load. Reload the page to try again."); }
+  printPage.open(subject, { el, num, far, high, metric, the: c => c, day: () => "", country: data.country, config: { bed: [256, 256] }, picture: (id, small) => photo([id], small),
     shared: { print: base + "/print" + (draft ? "?draft" : ""), page: location.origin + base } });
 }
 $("#print-all").onclick = () => print3d({ kind: "country", country: data.country, rides: data.rides.map(r => ({ ...r })) });
@@ -341,6 +369,7 @@ addEventListener("hashchange", () => { if (tab === "rides") hash(); else if (/^#
 let wait; addEventListener("resize", () => { clearTimeout(wait); wait = setTimeout(() => { if (map) { map.invalidateSize({ animate: false }); if (path) profile(); } }, 150); });
 (async () => {
   try { data = await get("index.json"); } catch { $("#gone").hidden = false; return; }
-  $("#app").hidden = false; $("#draft").hidden = !draft; $("h1:not(#gone h1)").textContent = data.title; document.title = data.title; $("#gaps").hidden = !data.gaps; $("#print-all").hidden = !data.prints;
+  $("#app").hidden = false; $("#draft").hidden = !draft; $("h1:not(#gone h1)").textContent = data.title; document.title = data.title; $("#gaps").hidden = !data.gaps; $("#print-all").hidden = !data.prints; $("#about").hidden = !data.about; $("#about").textContent = data.about || "";
+  $("#fly-all").textContent = data.rides.length > 1 ? "Ride along from the start" : "Ride along";
   words(); list(); drawMap(); hash();
 })();

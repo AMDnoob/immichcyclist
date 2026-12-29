@@ -127,6 +127,7 @@ function heading() {
   f.replaceChildren();
   $("#make").hidden = !(ride ? ride.points.length > 1 || ride.line : where && where !== "Virtual rides" && visible().some(r => r.line) && !mate);
   $("#share").hidden = !!ride || !!mate || !where || where === "Virtual rides";
+  drawStory();
   if (!ride) {
     const v = visible();
     const kind = show === "all" ? "Every ride" : "Rides with photos";
@@ -229,7 +230,7 @@ function drawProfile() {
   drawStats();
   const tight = innerWidth <= 800 && !$("#trace").hidden;                        // no room for the photos too on a phone
   $("#profile").classList.toggle("stat", !$("#trace").hidden);
-  $("#play").hidden = !has; $("#steep").hidden = P.length < 2 || P[0][1] == null;
+  $("#play").hidden = !has; $("#fly").hidden = P.length < 2; $("#steep").hidden = P.length < 2 || P[0][1] == null;
   const small = box.clientHeight < 200, W = box.clientWidth, H = box.clientHeight, size = has && !tight ? (small ? 46 : 58) : 0, foot = 20;
   if (P.length < 2) {
     readout("The full route is still on its way from Strava. It'll be here in a day or two.");
@@ -427,10 +428,39 @@ function view(i) {
   const cap = el("div", { id: "caption" }, el("strong", { textContent: clock(p.s) }));
   if (p.d != null) cap.append(el("span", { textContent: [far(p.d) + " in", ...ride.points.length > 1 ? valuesAt(p.d, ["power", "heart"]) : []].join(", ") }));
   cap.append(el("span", { textContent: num(i + 1) + " of " + num(ride.photos.length) }), el("a", { href: (location.protocol === "https:" && immich ? immich : "http://" + location.hostname + ":2283") + "/photos/" + p.id, target: "_blank", rel: "noopener", textContent: "Open in Immich" }));
+  if (p.caption) cap.prepend(el("strong", { className: "own", textContent: p.caption }));
+  cap.append(el("button", { type: "button", className: "link", textContent: p.caption ? "Change the caption" : "Add a caption", onclick: () => { stop(); captioning(cap, p, i); } }));
   box.replaceChildren(pic, prev, next, shut, cap);
   mark(i);
   for (const k of [1, 2]) { const q = ride.photos[i + k]; if (q && !q.video) new Image().src = "/api/photo/" + q.id + "/preview"; }
 }
+
+/* ---------- your own words ---------- */
+const saveWords = body => api("/api/words", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+function captioning(cap, p, i) {
+  const field = el("input", { type: "text", maxLength: 300, value: p.caption || "" }), wrong = el("span"), form = el("form", {}, field, el("button", { textContent: "Save" }), el("button", { type: "button", className: "link", textContent: "Cancel", onclick: () => view(i) }), wrong);
+  field.setAttribute("aria-label", "Caption"); wrong.setAttribute("role", "alert");
+  form.onsubmit = async e => { e.preventDefault(); try { p.caption = (await saveWords({ photo: p.id, text: field.value })).text; if (ride && ride.photos[at] === p) view(at); } catch (x) { wrong.textContent = x.message; } };
+  cap.replaceChildren(form); field.focus();
+}
+function drawStory(writing) {
+  const box = $("#story"), mine = ride; box.hidden = !ride; if (!ride) return box.replaceChildren();
+  if (!writing) return box.replaceChildren(ride.story ? el("p", { textContent: ride.story }) : "", el("button", { type: "button", className: "link", textContent: ride.story ? "Change the story" : "Write about this day", onclick: () => drawStory(true) }));
+  const field = el("textarea", { rows: 5, maxLength: 4000, value: ride.story || "", placeholder: "What do you want people to know about this day?" }), wrong = el("span"), form = el("form", {}, field, el("div", {}, el("button", { className: "add", textContent: "Save" }), el("button", { type: "button", className: "link", textContent: "Cancel", onclick: () => drawStory() }), el("span", { className: "quiet", textContent: "Only you see this, unless you share this ride on a public page." }), wrong));
+  field.setAttribute("aria-label", "Story"); wrong.setAttribute("role", "alert");
+  form.onsubmit = async e => { e.preventDefault(); try { mine.story = (await saveWords({ ride: mine.id, text: field.value })).text; if (ride === mine) { drawStory(); map.invalidateSize({ animate: false }); } } catch (x) { wrong.textContent = x.message; } };
+  box.replaceChildren(form); field.focus(); map.invalidateSize({ animate: false });
+}
+
+/* ---------- Ride along ---------- */
+let along = null;
+$("#fly").onclick = async () => {
+  stop(); closePhoto();
+  try { along ||= await import("/along.js?v=1"); } catch { return busy("Ride along didn't load. Reload the page to try again."); }
+  const r = ride, P = r.points.map(p => [p[2], p[3], p[1], p[0], 0]), stat = d => r.points.length > 1 ? valuesAt(d, ["speed", "power", "heart", "temp"]).join(", ") : "";
+  along.open({ name: r.name, story: r.story, points: P, shots: r.photos.filter(p => p.d != null).map(p => ({ id: p.id, src: "/api/photo/" + p.id + "/preview", small: thumb(p), film: p.video ? "/api/photo/" + p.id + "/video" : null, d: p.d, lat: p.lat, lon: p.lon, caption: p.caption, facts: [clock(p.s), far(p.d) + " in"].join(", ") })) },
+    { el, far, high, say: stat });
+};
 
 function closePhoto(refit = true) {
   if (at < 0) return;
@@ -450,7 +480,7 @@ $("#play").onclick = () => {
 };
 
 addEventListener("keydown", e => {
-  if (/INPUT|VIDEO/.test(e.target.tagName) || $("#print") || !ride || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (/INPUT|VIDEO|TEXTAREA/.test(e.target.tagName) || $("#print") || $("#along") || !ride || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "ArrowRight" && ride.photos.length) { e.preventDefault(); stop(); at < 0 ? go(0) : move(1); }
   if (e.key === "ArrowLeft" && at >= 0) { e.preventDefault(); stop(); move(-1); }
   if (e.key === "Escape" && at >= 0) { stop(); location.replace("#ride/" + ride.id); }
@@ -471,25 +501,25 @@ let printPage = null, config = {};
 async function openPrint() {
   stop();
   const subject = ride ? { kind: "ride", ride } : { kind: "country", country: where, rides: visible(), show };
-  try { printPage ||= await import("/print.js?v=9"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
-  printPage.open(subject, { el, num, far, high, day, metric, config, the, country: ride && (rides.find(r => r.id === ride.id) || {}).country });
+  try { printPage ||= await import("/print.js?v=10"); } catch { return busy("The 3D preview didn't load. Reload the page to try again."); }
+  printPage.open(subject, { el, num, far, high, day, metric, config, the, picture: (id, small) => "/api/photo/" + id + "/" + (small ? "thumbnail" : "preview"), country: ride && (rides.find(r => r.id === ride.id) || {}).country });
 }
 $("#make").onclick = openPrint;
 
 /* So is the window for sharing a country. */
 let sharePage = null;
 $("#share").onclick = async () => {
-  try { sharePage ||= await import("/sharing.js?v=6"); } catch { return busy("The sharing window didn't load. Reload the page to try again."); }
+  try { sharePage ||= await import("/sharing.js?v=7"); } catch { return busy("The sharing window didn't load. Reload the page to try again."); }
   sharePage.open(where, { api, el, num, far, day, the, site: config.site });
 };
 
 function route() {
-  if (printPage) printPage.close(); if (sharePage) sharePage.close();
+  if (printPage) printPage.close(); if (sharePage) sharePage.close(); if (along) along.close();
   const m = location.hash.match(/^#ride\/(\d+)(?:\/([0-9a-f-]+))?$/);
   if (m) openRide(+m[1], m[2] || null); else home();
 }
 
-function signIn() { if (printPage) printPage.close(); if (sharePage) sharePage.close(); $("#app").hidden = true; $("#login").hidden = false; $("#login input").focus(); ways(); }
+function signIn() { if (along) along.close(); if (printPage) printPage.close(); if (sharePage) sharePage.close(); $("#app").hidden = true; $("#login").hidden = false; $("#login input").focus(); ways(); }
 
 /* Single sign-on, when Immich is set up for it */
 const problems = {

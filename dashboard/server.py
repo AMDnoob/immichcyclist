@@ -3,14 +3,15 @@
 Sign-in uses your Immich account. Photos come straight from Immich with your own sign-in,
 and only the Immich user whose rides these are can open the dashboard.
 """
-import base64, bisect, gzip, hashlib, hmac, html, json, math, os, re, secrets, threading, time
+import base64, bisect, gzip, hashlib, hmac, html, io, json, math, os, re, secrets, threading, time
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 import numpy as np
 import requests
-import friends, landmarks, prints, shares
+from PIL import Image, ImageOps
+import friends, landmarks, prints, shares, stories
 
 IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").rstrip("/") + "/api"
 STATE = os.environ.get("STATE_DIR", "/state")
@@ -20,8 +21,9 @@ PUBLIC_SITE = os.environ.get("DASHBOARD_PUBLIC_URL", "").rstrip("/")      # used
 PUBLIC_IMMICH = os.environ.get("IMMICH_PUBLIC_URL", "").rstrip("/")      # used for "Open in Immich" when visiting over https
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 RAW = {".orf", ".arw", ".cr2", ".cr3", ".nef", ".raf", ".dng", ".rw2"}
-MIME = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".woff2": "font/woff2", ".png": "image/png", ".svg": "image/svg+xml"}
-CSP = ("default-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; style-src 'self' 'unsafe-inline'; "
+MIME = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".woff2": "font/woff2", ".png": "image/png", ".mjs": "text/javascript", ".svg": "image/svg+xml"}
+CSP = ("default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; media-src 'self' blob:; worker-src 'self' blob:; "
+       "connect-src 'self' data: blob: https://tiles.mapterhorn.com https://tiles.maps.eox.at; style-src 'self' 'unsafe-inline'; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 lock = threading.Lock()
 sessions, failures = {}, []      # failures: (time, email)
@@ -355,13 +357,16 @@ def ride_detail(token, id):
             f = min(max((s - T[i - 1]) / ((T[i] - T[i - 1]) or 1), 0), 1) if i else 0
             d = D[i - 1] + f * (D[i] - D[i - 1]) if i else 0
         shown.append({"id": p["id"], "s": round(s), "d": None if d is None else round(d), "lat": p["lat"], "lon": p["lon"], "video": p["video"], "camera": p["camera"]})
+    said = stories.load()
+    for p in shown:
+        p["caption"] = said["photos"].get(p["id"], "")
     keep, points = max(1, len(P) // 1600), []
     for i in range(0, len(P), keep):
         points.append([round(D[i]), round(A[i], 1) if A else None, P[i][0], P[i][1], T[i]])
     if P and (len(P) - 1) % keep:
         points.append([round(D[-1]), round(A[-1], 1) if A else None, P[-1][0], P[-1][1], T[-1]])
     return {"id": id, "name": r["name"], "type": r["type"], "local": r.get("local"), "clock": (r["start"] + offset) % 86400, "dist": r.get("dist", 0),
-            "climb": r.get("climb", 0), "moving": r.get("moving", 0), "line": r.get("line", ""), "points": points, "photos": shown, "stats": ride_stats(r, T, D, keep)}
+            "climb": r.get("climb", 0), "moving": r.get("moving", 0), "line": r.get("line", ""), "points": points, "photos": shown, "story": said["rides"].get(str(id), ""), "stats": ride_stats(r, T, D, keep)}
 
 
 try:
@@ -458,8 +463,8 @@ def public_rides(id, want, draft):
         file = shares.page(id, f"r/{n}.json", draft) if 0 <= n < len(data["rides"]) else None
         if file:
             pieces = [{"p": [list(q) for q in decode(p["line"], 100000)], "a": p.get("alt") or []} for p in json.loads(gzip.decompress(file))["pieces"]]
-            rides[n] = {"name": data["rides"][n]["name"], "pieces": pieces, "photos": [{"lat": p[1], "lon": p[2], "d": p[3]} for p in data["rides"][n].get("photos", [])]}
-    return {"country": data["country"], "rides": rides}
+            rides[n] = {"name": data["rides"][n]["name"], "pieces": pieces, "photos": [{"id": p[0], "lat": p[1], "lon": p[2], "d": p[3]} for p in data["rides"][n].get("photos", [])]}
+    return {"country": data["country"], "rides": rides, "photo": lambda name: shares.page(id, f"p/{name}.jpg", draft)}
 
 
 def public_ride(r):
@@ -545,7 +550,7 @@ def build_print(token, want, source, page=None):
     printer = None if page else prints.settings(os.path.join(STATE, "printer.3mf"))      # its settings are the owner's
     bed = printer[2] if printer else (number("bedx", 100, 1000, BED[0]), number("bedy", 100, 1000, BED[1]))
     colors = want.get("colors")
-    colors = colors if isinstance(colors, list) and len(colors) == 13 and all(re.fullmatch(r"#[0-9a-fA-F]{6}", str(c)) for c in colors) else None
+    colors = colors if isinstance(colors, list) and len(colors) == 17 and all(re.fullmatch(r"#[0-9a-fA-F]{6}", str(c)) for c in colors) else None
     layer = "0.12" if glue and want.get("smooth") else None
     if form not in ("preview", "3mf", "stl"):
         raise ValueError
@@ -610,6 +615,7 @@ def build_print(token, want, source, page=None):
         scene.gap = number("gap", .05, .6, prints.GAP)
         if glue:
             dress(scene, want, routes, rides, days, steep, info, form, page)
+            style = add_pictures(token, scene, want, page)
         if cut:
             pieces, more = prints.tiled(scene, cut, tile, keys, title, detail, fine, bed, glue, mount, magnet)
             info.update(more)
@@ -621,13 +627,16 @@ def build_print(token, want, source, page=None):
             if not re.fullmatch(r"https?://[!-~]{3,190}", address):
                 raise prints.PrintError("The QR code needs a web address that starts with https://")
             pieces.append(prints.qr_tag(address, (0, min(p["at"][1] for p in pieces if p["at"]) - 45)))
+        if style:
+            hung = [f["picture"] for f in scene.frames if "picture" in f]
+            info.update(pictures=hung, unhung=min(12, len(want["pictures"]["ids"])) - len(hung), frames=style)
     info["glue"] = glue
     # One file for each set of filaments: (what's in it, its pieces, how far its slot numbers are from 1)
-    sets = {"terrain": 0, "route and title": 4, "lakes": 8, "days": 9}
+    sets = {"terrain": 0, "route and title": 4, "lakes": 8, "days": 9, "picture frames": 13}
     groups = {k: [] for k in sets}
     for p in pieces:
         slot = p["parts"][0][1]
-        groups["terrain" if not p.get("glue") else "days" if slot > 9 else "lakes" if slot > 8 else "route and title"].append(p)
+        groups["terrain" if not p.get("glue") else "picture frames" if slot > 13 else "days" if slot > 9 else "lakes" if slot > 8 else "route and title"].append(p)
     groups, tower = [(k, g) for k, g in groups.items() if g], 0 if glue or kind == "test" else prints.TOWER     # level color changes don't need a prime tower
 
     def plated(g):
@@ -657,6 +666,8 @@ def build_print(token, want, source, page=None):
             files.append((label + ".3mf", prints.as_3mf(plates, label, bed, printer, tints, layer)))
         else:
             files += [(f"{label}, plate {k + 1} of {len(plates)}.3mf", prints.as_3mf([p], label, bed)) for k, p in enumerate(plates)]
+    if glue and scene.frames and scene.frame[1] == "paper":
+        files.append(("Photos to cut out.pdf", prints.picture_sheet(scene, scene.frame[0], not want.get("metric"))))
     if len(files) == 1:
         return files[0][1], "model/3mf", files[0][0]
     return prints.bundle(files), "application/zip", name + " 3MF.zip"
@@ -697,6 +708,60 @@ def dress(scene, want, routes, rides, days, steep, info, form, page=None):
         info.update(lakes=len(scene.lakes), rivers=len(scene.rivers), passes=len(scene.wants))
 
 
+recent = {}              # photo -> decoded image, for the last few prints
+
+
+def add_pictures(token, scene, want, page=None):
+    """Loads the photos chosen for picture frames, and where each was taken. Returns the kind of frame, or None."""
+    p = want.get("pictures")
+    if not isinstance(p, dict) or p.get("style") not in ("print", "paper") or not p.get("ids"):
+        return None
+    ids, where = [str(x) for x in p["ids"]][:12], {}
+    scene.frame = (number_or(p.get("size"), 18, 70, 30), p["style"])
+    if page:
+        where = {q["id"]: (q["lat"], q["lon"]) for r in page["rides"].values() for q in r["photos"] if q["id"] in ids}
+    else:
+        rides = rides_sorted()
+        starts = [r["start"] for r in rides]
+        for q in all_photos(token):
+            if q["id"] in ids:
+                k = bisect.bisect_right(starts, q["when"])
+                t = next((load_track(x["id"]) for x in reversed(rides[max(0, k - 4):k]) if q["when"] <= x["end"]), None)
+                if t and len(t.get("p") or []) > 1:                            # on the road at that moment, so frames line the route
+                    T, s = t["t"], q["when"] - next(x["start"] for x in reversed(rides[max(0, k - 4):k]) if q["when"] <= x["end"])
+                    where[q["id"]] = tuple(t["p"][min(len(T) - 1, bisect.bisect_left(T, s))])
+                elif q["lat"] is not None:
+                    where[q["id"]] = (q["lat"], q["lon"])
+
+    def picture(id):
+        if id not in recent:
+            if page:
+                data = page["photo"](id)
+            else:
+                r = requests.get(f"{IMMICH}/assets/{id}/thumbnail?size=preview", headers=auth(token), timeout=30)
+                data = r.content if r.status_code == 200 else None
+            if not data:
+                return None
+            try:
+                im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+            except (OSError, ValueError):
+                return None
+            im.thumbnail((1200, 1200))
+            recent[id] = im
+            while len(recent) > 40:
+                recent.pop(next(iter(recent)))
+        return recent[id]
+    for id in ids:
+        im = where.get(id) and re.fullmatch(r"[0-9a-f-]{12,36}", id) and picture(id)
+        if im:
+            at = scene.mm([where[id]])[0]
+            if 0 < at[0] < scene.W and 0 < at[1] < scene.D:
+                scene.pictures.append((at, id, im))
+    if not scene.pictures and want.get("form") != "preview":
+        raise prints.PrintError("The chosen photos couldn't be loaded, or were taken outside this map. Pick others, or turn off picture frames.")
+    return p["style"]
+
+
 def number_or(v, low, high, default):
     return default if v in (None, "") else min(high, max(low, float(v)))
 
@@ -731,20 +796,31 @@ def share_status(country):
             listed.append({"id": r["id"], "name": r["name"], "local": r.get("local"), "dist": r.get("dist", 0), "who": r.get("who"), "file": r["id"] in files})
     id, share = shares.find(country)
     job = shares.jobs.get(country)
-    return {"rides": listed, "id": id, "public": bool(share and share.get("public")),
+    return {"rides": listed, "words": words_mark([x["id"] for x in listed]), **told([x["id"] for x in listed]), "id": id, "public": bool(share and share.get("public")),
             "live": share and share.get("live"), "draft": share and share.get("draft"), "job": job}
 
 
-def ride_photos(token, country):
-    """The photos taken on each ride that can be shared: {ride id: [photo]}. Videos aren't shared."""
-    rides, mine = rides_sorted(), {r["id"] for r in share_status(country)["rides"] if r["file"]}
+def ride_photos(token, country, every=False):
+    """The photos and clips taken on each ride that can be shared, or on every ride there: {ride id: [photo]}"""
+    rides, mine = rides_sorted(), {r["id"] for r in share_status(country)["rides"] if r["file"] or every}
     starts, out = [r["start"] for r in rides], {}
     for p in all_photos(token):
         k = bisect.bisect_right(starts, p["when"])                             # overlapping activities: same choice as in the list
         id = next((x["id"] for x in reversed(rides[max(0, k - 4):k]) if p["when"] <= x["end"]), None)
-        if id in mine and not p["video"]:
+        if id in mine:
             out.setdefault(id, []).append(p)
     return out
+
+
+def told(ids):
+    d = stories.load()
+    return {"stories": [i for i in ids if d["rides"].get(str(i))], "captions": list(d["photos"])}
+
+
+def words_mark(ids):
+    """Changes whenever a story or caption does, so the sharing window can tell that a preview is out of date."""
+    d = stories.load()
+    return hashlib.sha256(json.dumps([[d["rides"].get(str(i)) for i in ids], sorted(d["photos"].items())]).encode()).hexdigest()[:16]
 
 
 def share_do(token, want):
@@ -766,11 +842,24 @@ def share_do(token, want):
         if chosen:
             photos = {id: [p for p in v if p["id"] in chosen] for id, v in ride_photos(token, country).items() if id in ids}
 
+        clips = sum(p["video"] for v in photos.values() for p in v)
+        if clips > shares.CLIPS:
+            raise shares.ShareError(f"A page can have up to {shares.CLIPS} video clips. You've chosen {clips}.")
+        said = stories.load()
+
+        def video(id, path):
+            with requests.get(f"{IMMICH}/assets/{id}/video/playback", headers=auth(token), stream=True, timeout=120) as r:
+                r.raise_for_status()
+                with open(path, "wb") as f:
+                    for chunk in r.iter_content(1 << 20):
+                        f.write(chunk)
+        extra = {"about": stories.tidy("rides", want.get("about") or ""), "rides": said["rides"], "photos": said["photos"], "sound": bool(want.get("sound")), "video": video, "words": share_status(country)["words"]}
+
         def fetch(id):
             r = requests.get(f"{IMMICH}/assets/{id}/thumbnail?size=preview", headers=auth(token), timeout=60)
             r.raise_for_status()
             return r.content
-        shares.start(country, ids, prints.clean(want.get("title", ""), 90) or country, bool(want.get("names")), trim, ends, photos, fetch, bool(want.get("prints")))
+        shares.start(country, ids, prints.clean(want.get("title", ""), 90) or country, bool(want.get("names")), trim, ends, photos, fetch, bool(want.get("prints")), extra)
     elif do == "publish":
         shares.publish(country)
     elif do == "stop":
@@ -910,6 +999,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.make_shared(m[1], bool(m[2]), body)
         if self.path == "/api/share":
             return self.share(body)
+        if self.path == "/api/words":
+            return self.words(body)
         if self.path == "/api/friends":
             return self.friend(body)
         if self.path == "/api/oauth/start":
@@ -998,6 +1089,8 @@ class Handler(BaseHTTPRequestHandler):
         draft = urlsplit(self.path).query == "draft"
         if draft and not allowed(self.token()):
             draft = False
+        if name and name.endswith(".mp4"):
+            return self.film(shares.page(id, name, draft, True))
         data = shares.page(id, name or "index.json", draft)
         if name:
             if not data:
@@ -1011,6 +1104,60 @@ class Handler(BaseHTTPRequestHandler):
         if data:
             text = text.replace("<title>Shared rides</title>", f"<title>{html.escape(json.loads(gzip.decompress(data))['title'])}</title>")
         self.send(text.encode(), 200 if data else 404, "text/html; charset=utf-8", [("Cache-Control", "no-cache"), ("Referrer-Policy", "strict-origin-when-cross-origin")])
+
+    def film(self, path):
+        """A clip, or the part of it the browser asks for. Phones won't play video without that."""
+        if not path:
+            return self.send({"error": "not found"}, 404)
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+            a, b = 0, size - 1
+            if m and (m[1] or m[2]):
+                a, b = (int(m[1]), min(size - 1, int(m[2]) if m[2] else size - 1)) if m[1] else (max(0, size - int(m[2])), size - 1)
+                if a > b:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    return self.end_headers()
+            else:
+                m = None
+            self.send_response(206 if m else 200)
+            for k, v in (("Content-Type", "video/mp4"), ("Content-Length", str(b - a + 1)), ("Accept-Ranges", "bytes"), ("Cache-Control", "private, max-age=86400"), ("X-Content-Type-Options", "nosniff"), ("X-Robots-Tag", "noindex")):
+                self.send_header(k, v)
+            if m:
+                self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+            self.end_headers()
+            f.seek(a)
+            left = b - a + 1
+            while left > 0:
+                chunk = f.read(min(262144, left))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
+
+    def words(self, body):
+        """Saves a story for a ride, or a caption for a photo."""
+        try:
+            if "application/json" not in self.headers.get("Content-Type", ""):
+                return self.send({"error": "not found"}, 404)
+            if not allowed(self.token()):
+                return self.send({"error": "sign in"}, 401)
+            want = json.loads(body)
+            if want.get("photo"):
+                if not re.fullmatch(UUID, want["photo"]):
+                    raise ValueError
+                return self.send({"text": stories.change("photos", want["photo"], want["text"])})
+            if int(want["ride"]) not in {r["id"] for r in rides_sorted()}:
+                raise ValueError
+            self.send({"text": stories.change("rides", int(want["ride"]), want["text"])})
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.send({"error": "That didn't save. Try again."}, 400)
+        except OSError:
+            self.send({"error": "That couldn't be saved. Check that the drive isn't full."}, 500)
+        except requests.RequestException:
+            self.send({"error": "Immich isn't answering. Check that it's running."}, 502)
 
     def make(self, body):
         token = self.token()
@@ -1092,7 +1239,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.oauth_finish()
             if path == "/api/signin":
                 return self.send(signin(), extra=[("Cache-Control", "no-store")])
-            m = re.fullmatch(rf"/share/({shares.ID})(?:/([\w/]+\.(?:json|jpg)))?", path)
+            m = re.fullmatch(rf"/share/({shares.ID})(?:/([\w/]+\.(?:json|jpg|mp4)))?", path)
             if m:
                 return self.shared(m[1], m[2])
             if not path.startswith("/api/"):
@@ -1110,7 +1257,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/share":
                 return self.send(share_status(parse_qs(urlsplit(self.path).query).get("country", [""])[0]))
             if path == "/api/share/photos":
-                return self.send({k: [p["id"] for p in v] for k, v in ride_photos(token, parse_qs(urlsplit(self.path).query).get("country", [""])[0]).items()})
+                q = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                return self.send({k: [[p["id"], int(p["video"])] for p in v] for k, v in ride_photos(token, q.get("country", [""])[0], "every" in q).items()})
             m = re.fullmatch(r"/api/rides/(\d+)", path)
             if m:
                 d = ride_detail(token, int(m[1]))
@@ -1131,7 +1279,7 @@ class Handler(BaseHTTPRequestHandler):
         with open(full, "rb") as f:
             body = f.read()
         ext = os.path.splitext(full)[1]
-        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js", "print.css", "share.html", "share.js", "sharing.js") else "max-age=604800")])
+        self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js", "print.css", "share.html", "share.js", "sharing.js", "along.js", "along.css") else "max-age=604800")])
 
     def media(self, token, id, size):
         h = dict(auth(token), **{"Accept-Encoding": "identity"})

@@ -6,9 +6,9 @@ the browser. The API is only used to tell which ride is which.
 
 A public page is a folder of finished files. Visitors get those files and nothing else.
 Starts, finishes and places you often set out from are cut away before anything is written.
-Photos go on a page only if you choose them. They're saved as new pictures, without the date, place or camera in the originals.
+Photos and clips go on a page only if you choose them. They're saved as new files, without the date, place or camera in the originals.
 """
-import gzip, hashlib, hmac, html, io, json, math, os, re, secrets, shutil, struct, threading, time
+import gzip, hashlib, hmac, html, io, json, math, os, re, secrets, shutil, struct, subprocess, threading, time
 import csv
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -23,11 +23,13 @@ OWN = os.path.join(HOME, "files")
 MOST = 60_000_000      # bytes in one ride file
 OFTEN = 5              # this many starts and finishes in one spot make it a place to hide on every ride
 WIDE = 1000            # meters hidden around those places, at least
+CLIPS, CLIP = 150, 60   # the most video clips on one page, and the most seconds of each
 PHOTOS = 5000          # the most photos on one page
 GAP = 400              # meters without a position: treated as a break, not a straight road
 STEP = 9               # meters between the places a ride is compared with the road network, about half the 18 it takes to be the same road
 ID = r"[a-z0-9\-]{1,40}-[\w\-]{12}"
 lock = threading.RLock()
+filming = threading.Lock()
 jobs = {}              # country -> {"done", "total", "error"}
 
 
@@ -81,7 +83,11 @@ def read_fit(data):
                     if find.get(253, (0, 0))[1] == 4:
                         v = struct.unpack_from(big + "I", data, i + find[253][0])[0]
                         when = None if v == 0xFFFFFFFF else v + 631065600      # FIT counts from the end of 1989
-                    out.append((lat * 180 / 2 ** 31, lon * 180 / 2 ** 31, alt, when))
+                    warm = None
+                    if find.get(13, (0, 0))[1] == 1:
+                        v = struct.unpack_from("b", data, i + find[13][0])[0]
+                        warm = None if v == 0x7F else v
+                    out.append((lat * 180 / 2 ** 31, lon * 180 / 2 ** 31, alt, when, warm))
             i += size
         start = end + 2
     return out
@@ -95,6 +101,7 @@ def read_xml(data):
         if tag not in ("trkpt", "Trackpoint"):
             continue
         lat, lon, alt, when = p.get("lat"), p.get("lon"), None, None
+        warm = None
         for c in p.iter():
             name = c.tag.rsplit("}", 1)[-1]
             if name in ("ele", "AltitudeMeters"):
@@ -105,12 +112,14 @@ def read_xml(data):
                     when = (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
                 except ValueError:
                     pass
+            elif name == "atemp":
+                warm = c.text
             elif name == "LatitudeDegrees":
                 lat = c.text
             elif name == "LongitudeDegrees":
                 lon = c.text
         if lat and lon:
-            out.append((float(lat), float(lon), float(alt) if alt else None, when))
+            out.append((float(lat), float(lon), float(alt) if alt else None, when, float(warm) if warm else None))
     return out
 
 
@@ -119,16 +128,16 @@ def positions(data):
 
 
 def grid(points):
-    p = np.array([(q[0], q[1], np.nan if q[2] is None else q[2], q[3] or np.nan) for q in points], float).reshape(-1, 4)
+    p = np.array([(q[0], q[1], np.nan if q[2] is None else q[2], q[3] or np.nan, np.nan if len(q) < 5 or q[4] is None else q[4]) for q in points], float).reshape(-1, 5)
     return p[(np.abs(p[:, 0]) <= 90) & (np.abs(p[:, 1]) <= 180) & ((p[:, 0] != 0) | (p[:, 1] != 0))]
 
 
 def read_file(name):
-    """A ride from your download: array of (lat, lon, altitude, time). Rides added one at a time are in own/."""
+    """A ride from your download: array of (lat, lon, altitude, time, temperature). Rides added one at a time are in own/."""
     root = os.path.realpath(OWN if name.startswith("own/") else EXPORT)
     full = os.path.realpath(os.path.join(root, name.removeprefix("own/")))
     if not full.startswith(root + os.sep):
-        return np.zeros((0, 4))
+        return np.zeros((0, 5))
     with open(full, "rb") as f:
         data = f.read()
     if data[:2] == b"\x1f\x8b":
@@ -486,7 +495,7 @@ def write(folder, name, data):
 
 
 def placed(photos, pieces, circles):
-    """Where on a shared ride each photo was taken: [(photo, lat, lon, meters along)]. Photos from the hidden parts are left out."""
+    """Where on a shared ride each photo was taken: [(photo, lat, lon, meters along, altitude, temperature)]. Photos from the hidden parts are left out."""
     out, before = [], 0.0
     for p in pieces:
         d, t = length(p), p[:, 3]
@@ -499,7 +508,10 @@ def placed(photos, pieces, circles):
                 lat, lon, along = (float(np.interp(at, np.arange(len(p)), v)) for v in (p[:, 0], p[:, 1], d))
                 spots = np.array([(lat, lon)] + ([(photo["lat"], photo["lon"])] if photo.get("lat") is not None and photo.get("lon") is not None else []))
                 if not any((away(spots, c) < r).any() for c, r in circles):
-                    out.append((photo, lat, lon, before + along))
+                    def here(c):
+                        ok = np.nonzero(~np.isnan(p[:, c]))[0]
+                        return float(np.interp(at, ok, p[ok, c])) if len(ok) > len(p) / 2 else None
+                    out.append((photo, lat, lon, before + along, here(2), here(4)))
         before += d[-1]
     return out
 
@@ -517,12 +529,26 @@ def picture(data, folder, name):
     return size
 
 
-def again(folder, draft, name):
-    """Uses a finished picture from the page as it was. True if it's still there."""
+def clip(source, folder, name, sound):
+    """Saves a video as a short, small clip with nothing in the file but picture and sound. Returns its length in seconds."""
+    import imageio_ffmpeg
+    out = os.path.join(folder, "p", name + ".mp4")
+    size = "scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))',scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
+    done = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", source, "-t", str(CLIP), "-map", "0:v:0", *(["-map", "0:a:0?"] if sound else []),
+                           "-vf", size, "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "25", "-maxrate", "4M", "-bufsize", "8M", "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+                           "-map_metadata", "-1", "-map_chapters", "-1", "-dn", "-sn", "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact", "-movflags", "+faststart", out], capture_output=True, timeout=900)
+    if done.returncode or not os.path.getsize(out):
+        raise ValueError(done.stderr.decode("utf8", "ignore")[-200:])
+    _, seconds = imageio_ffmpeg.count_frames_and_secs(out)
+    return round(max(1.0, seconds), 1)
+
+
+def again(folder, draft, name, video=False):
+    """Uses a finished picture or clip from the page as it was. True if it's still there."""
     for page_ in ("draft", "live"):
         try:
-            for end in ("", "s"):
-                old, new = (os.path.join(d, "p", f"{name}{end}.jpg") for d in (os.path.join(folder, page_), draft))
+            for end in ("", "s", ".mp4") if video else ("", "s"):
+                old, new = (os.path.join(d, "p", f"{name}{end}" + ("" if end == ".mp4" else ".jpg")) for d in (os.path.join(folder, page_), draft))
                 try:
                     os.link(old, new)                                          # the same file in both places, so it takes no extra room
                 except FileNotFoundError:
@@ -539,8 +565,9 @@ def find(country):
     return next(((i, s) for i, s in index().items() if s["country"] == country), (None, None))
 
 
-def build(country, ids, title, names, trim, ends, photos, fetch, prints, job):
-    """Writes a draft. photos: {ride: the photos you chose}. fetch: gets a photo from Immich. prints: whether visitors can make 3D prints. ends: {ride: its start and finish} for all your rides, for finding the places to hide."""
+def build(country, ids, title, names, trim, ends, photos, fetch, prints, extra, job):
+    """Writes a draft. photos: {ride: the photos you chose}. fetch: gets a photo from Immich. prints: whether visitors can make 3D prints.
+    extra: {"about", "rides", "photos": your words, "sound": whether clips keep theirs, "video": gets a clip from Immich}. ends: {ride: its start and finish} for all your rides, for finding the places to hide."""
     files, key = exported(), secret()
     rides, loaded = [], []
     for id in ids:
@@ -582,7 +609,7 @@ def build(country, ids, title, names, trim, ends, photos, fetch, prints, job):
         name = files[id][0].strip()[:120] if names else ""
         fine = [thin(p, 4) for p in pieces]
         write(draft, f"r/{n}.json", {"pieces": [{"line": encode(p), "alt": alts(p)} for p in fine]})
-        rides.append({"name": name or f"Ride {n + 1}", "dist": round(dist), "climb": round(climb), "lines": [encode(thin(p, 20)) for p in pieces], "photos": []})
+        rides.append({"name": name or f"Ride {n + 1}", "dist": round(dist), "climb": round(climb), "lines": [encode(thin(p, 20)) for p in pieces], "photos": [], "story": extra["rides"].get(str(id), "")})
         shots += [(rides[-1], *x) for x in placed(photos.get(id, []), pieces, own + hidden)]
         everything += pieces
         total += dist; up += climb
@@ -598,20 +625,35 @@ def build(country, ids, title, names, trim, ends, photos, fetch, prints, job):
         job.update(done=0, total=len(shots), photos=True)
 
         def one(shot):
-            ride, photo, lat, lon, along = shot
-            old = known.get(photo["id"])
-            if old and old[0] and old[0] == photo.get("edited") and again(folder, draft, old[1]):
-                name, size = old[1], old[2:]
+            ride, photo, lat, lon, along, high, warm = shot
+            more = {k: v for k, v in (("c", extra["photos"].get(photo["id"])), ("h", high is not None and round(high)), ("t", warm is not None and round(warm))) if v or v == 0 and v is not False}
+            entry = lambda name, size: (ride, [name, round(lat, 5), round(lon, 5), round(along), *size, more])
+            film, old = bool(photo.get("video")), known.get(photo["id"])
+            stamp = f"{photo.get('edited')} {bool(extra['sound'])}" if film and photo.get("edited") else photo.get("edited")
+            if old and old[0] and old[0] == stamp and again(folder, draft, old[1], film):
+                if film:
+                    more["v"] = old[4]
                 job["done"] += 1
-                return ride, [name, round(lat, 5), round(lon, 5), round(along), *size]
-            name, size = secrets.token_hex(6), None
+                return entry(old[1], old[2:4])
+            name, size, temp = secrets.token_hex(6), None, None
             try:
                 size = picture(fetch(photo["id"]), draft, name)
-                known[photo["id"]] = [photo.get("edited"), name, *size]
-            except (OSError, ValueError, Image.DecompressionBombError) as e:
-                print("share: a photo didn't load:", type(e).__name__, flush=True)
+                if film:
+                    temp = os.path.join(draft, name + ".in")
+                    extra["video"](photo["id"], temp)
+                    with filming:                                              # one at a time: each uses the whole processor
+                        more["v"] = clip(temp, draft, name, extra["sound"])
+                known[photo["id"]] = [stamp, name, *size] + ([more["v"]] if film else [])
+            except (OSError, ValueError, Image.DecompressionBombError, subprocess.SubprocessError) as e:
+                print("share: a photo or clip didn't load:", type(e).__name__, flush=True)
+                size = None
+                for end in (".jpg", "s.jpg", ".mp4"):
+                    if os.path.exists(os.path.join(draft, "p", name + end)):
+                        os.remove(os.path.join(draft, "p", name + end))
+            if temp and os.path.exists(temp):
+                os.remove(temp)
             job["done"] += 1
-            return size and (ride, [name, round(lat, 5), round(lon, 5), round(along), *size])
+            return size and entry(name, size)
         with ThreadPoolExecutor(4) as pool:
             for got in pool.map(one, shots):
                 if got:
@@ -631,11 +673,11 @@ def build(country, ids, title, names, trim, ends, photos, fetch, prints, job):
             r["name"] = f"{r['name']} {k + 1}"
     job["roads"] = True
     write(draft, "roads.json", roads([p[:, :3] for p in everything]))
-    write(draft, "index.json", {"title": title, "country": country, "rides": rides, "dist": round(total), "climb": round(up), "gaps": bool(touched), "prints": prints})
+    write(draft, "index.json", {"title": title, "country": country, "rides": rides, "dist": round(total), "climb": round(up), "gaps": bool(touched), "prints": prints, "about": extra["about"]})
     with lock:
         all_ = index()
         share = all_.get(id_, share)
-        share.update(draft={"title": title, "names": names, "trim": trim, "prints": prints, "ids": ids, "rides": len(rides), "hidden": len(hidden), "photos": [p["id"] for v in photos.values() for p in v], "shown": shown, "left": asked - len(shots), "failed": len(shots) - shown, "at": time.time()})
+        share.update(draft={"title": title, "names": names, "trim": trim, "prints": prints, "ids": ids, "rides": len(rides), "hidden": len(hidden), "photos": [p["id"] for v in photos.values() for p in v], "shown": shown, "clips": sum("v" in p[6] for r in rides for p in r["photos"]), "about": extra["about"], "sound": extra["sound"], "words": extra["words"], "left": asked - len(shots), "failed": len(shots) - shown, "at": time.time()})
         shutil.rmtree(os.path.join(folder, "draft"), ignore_errors=True)
         os.replace(draft, os.path.join(folder, "draft"))
         all_[id_] = share
@@ -684,16 +726,19 @@ def stop(country):
             shutil.rmtree(os.path.join(HOME, id), ignore_errors=True)
 
 
-def page(id, name, draft):
-    """A finished file of a page, or None. Everything but photos is compressed."""
-    photo = re.fullmatch(r"p/[0-9a-f]{12}s?\.jpg", name)
+def page(id, name, draft, where=False):
+    """A finished file of a page, or None. Everything but photos and clips is compressed. where: its path instead."""
+    photo = re.fullmatch(r"p/[0-9a-f]{12}(s?\.jpg|\.mp4)", name)
     if not re.fullmatch(ID, id) or not (photo or re.fullmatch(r"(index|roads|r/\d{1,5})\.json", name)):
         return None
     share = index().get(id)
     if not share or not (draft or share.get("public")):
         return None
+    full = os.path.join(HOME, id, "draft" if draft else "live", name + ("" if photo else ".gz"))
+    if where:
+        return full if os.path.isfile(full) else None
     try:
-        with open(os.path.join(HOME, id, "draft" if draft else "live", name + ("" if photo else ".gz")), "rb") as f:
+        with open(full, "rb") as f:
             return f.read()
     except OSError:
         return None

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import manifold3d as m3
 import numpy as np
 import requests
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 # Where heights come from, best first: (short name, address, pixels per tile, largest zoom, zoom covered everywhere)
 SOURCES = [("mh-", os.environ.get("TERRAIN_URL", "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp"), 512, 15, 12),
@@ -348,6 +348,7 @@ class Scene:
             raise PrintError("There are no routes to print here yet.")
         self.source, self.gap = source, GAP
         self.days, self.steep, self.lakes, self.rivers, self.flags, self.wants = [], [], [], [], [], []
+        self.pictures, self.frames, self.frame = [], [], (30, "print")                                    # pictures: [(place on the map, key, image)]
         width, depth = width and width - extra[0], depth and depth - extra[1]
         every = np.array([(lat, lon) for rings in outline for lon, lat in rings[0]] if outline else [p[:2] for t in tracks for p in t])
         lon0 = np.median(every[:, 1])
@@ -540,8 +541,36 @@ class Scene:
                 foot = m3.CrossSection.square((3, 3), True).translate((x, y))
                 if any((foot ^ g).area() > 8.99 for g in regions) and (foot ^ whole).is_empty() and all((foot ^ q).is_empty() for q, _ in self.lakes) \
                         and all(math.hypot(f["at"][0] - x, f["at"][1] - y) > 5 for f in self.flags):
-                    self.flags.append({"at": (x, y), "near": at, "name": name, "high": f"{high:,.0f} m" if metric else f"{high * 3.28084:,.0f} ft"})
+                    self.flags.append({"at": (x, y), "near": at, "foot": (2, 1.6), "clear": self.clearance((x, y), 0, 40), "name": name, "high": f"{high:,.0f} m" if metric else f"{high * 3.28084:,.0f} ft"})
                     break
+
+    def clearance(self, at, left, right):
+        """How far a sign has to rise above its foot to clear the hills around it. left, right: its reach to each side."""
+        x, y = np.meshgrid(np.linspace(at[0] - left, at[0] + right, 60), at[1] + np.array([-3, -1.5, 0, 1.5, 3]))
+        inside = (x > 0) & (x < self.W) & (y > 0) & (y < self.D)
+        around = self.rise(self.altitude(np.stack([x[inside], y[inside]], 1))) if inside.any() else np.zeros(1)
+        return max(0.0, float(np.max(around)) - float(self.rise(self.altitude(at))[0])) + .07 * self.hill      # ridges print a little sharper than they are
+
+    def hang(self, regions, w):
+        """Finds room for picture frames, as close as possible to where each photo was taken and standing behind the route."""
+        if not self.pictures:
+            return
+        whole = self.trace(self.route, False).offset(self.gap + .3, m3.JoinType.Round)
+        regions = [g.offset(-1.4, m3.JoinType.Miter) for g in regions]
+        for at, key, image in self.pictures:
+            best = None
+            for far in (4, 5.5, 7.5, 10, 13, 17, 22):
+                for a in (90, 70, 110, 50, 130, 30, 150, 10, 170, -10, 190, -40, 220, -90):
+                    x, y = at[0] + far * math.cos(math.radians(a)), at[1] + far * math.sin(math.radians(a))
+                    foot = m3.CrossSection.square((5.2, 3.6), True).translate((x, y))
+                    if any((foot ^ g).area() > 18.7 for g in regions) and (foot ^ whole).is_empty() and all((foot ^ q).is_empty() for q, _ in self.lakes) \
+                            and all(abs(f["at"][0] - x) > w + 6 or abs(f["at"][1] - y) > 8 for f in self.frames) and all(abs(f["at"][1] - y) > 5 or x + w / 2 + 3 < f["at"][0] - 1 or x - w / 2 - 3 > f["at"][0] + 44 for f in self.flags) and all(math.hypot(f["at"][0] - x, f["at"][1] - y) > 7 for f in self.flags):
+                        best = x, y
+                        break
+                if best:
+                    break
+            if best:
+                self.frames.append({"at": best, "foot": (4, 2.4), "clear": self.clearance(best, w / 2 + 2, w / 2 + 2), "key": key, "image": image, "number": len(self.frames) + 1})
 
     def coast(self, land, x0, y0, cell):
         """The edge of the land as a smooth line instead of steps along the grid. land: cells, with a few to spare all round."""
@@ -601,12 +630,21 @@ class Scene:
                 low = max(self.base, level - 1.6)
                 slots.append(m3.Manifold.extrude(p.offset(gap, m3.JoinType.Round), 1000).translate((0, 0, low)))
                 pieces.append(("Lake", 9, m3.Manifold.extrude(p, level - low).translate((0, 0, low))))
-        for f in self.flags:
-            foot = m3.CrossSection.square((2 + 2 * gap, 1.6 + 2 * gap), True).translate(f["at"])
+        for f in self.flags + self.frames:
+            size = f["foot"]
+            foot = m3.CrossSection.square((size[0] + 2 * gap, size[1] + 2 * gap), True).translate(f["at"])
             if (foot ^ keep).area() > foot.area() * .99:
                 c, q = (min(max(round((f["at"][k] - at[k + 1]) / cell), 0), n) for k, n in ((0, nx), (1, ny)))
-                f["low"] = max(self.base, float(top[q, c]) - 7)
-                f["deep"] = float(top[q, c]) - f["low"]
+                high = float(top[q, c])
+                if size[0] > 2 and high < self.base + 5:                       # on low land, a small stand for the frame to sit in
+                    stand = cells(foot.offset(1.6, m3.JoinType.Round))
+                    high = self.base + 5
+                    top[corners(stand)] = np.maximum(top[corners(stand)], high)
+                    land = land | stand
+                    if coast is not None:
+                        coast = coast + foot.offset(1.4, m3.JoinType.Round)
+                f["low"] = max(self.base, high - 7)
+                f["deep"] = high - f["low"]
                 slots.append(m3.Manifold.extrude(foot, 1000).translate((0, 0, f["low"])))
         body = solid(untangle(land), self.base, top, *at)
         if body is None:
@@ -704,7 +742,7 @@ def flags(scene, at, fine):
         lines = [lettering(t, cap, 40, 800) for t, cap in ((f["name"], 3.6), (f["high"], 3.2))]
         lines = [q for q in lines if q]
         w = max(12.0, max(q[1] for q in lines) + 2.8)
-        h, pole = 11.4, f["deep"] + 11
+        h, pole = 11.4, f["deep"] + max(11, f["clear"] + 3)
         words = m3.CrossSection()
         for (shape, _, _), y in zip(lines, (6.3, 1.7)):
             words = words + shape.translate((1.4, pole + y))
@@ -712,6 +750,91 @@ def flags(scene, at, fine):
         parts = [("Flags", 6, as_mesh(stick)), ("Lettering", 7, as_mesh(m3.Manifold.extrude(words, .6).translate((0, 0, 1.6)), 0))]
         out.append({"name": f"Flag, {f['name']}", "glue": True, "stand": True, "at": (at[0] + f["at"][0], at[1] + f["at"][1] + .8), "lift": f["low"], "parts": [p for p in parts if p[2] is not None]})
     return out
+
+
+def tones(image, w, h, fine):
+    """A photo as four flat shapes, darkest first, that fill w x h mm without overlapping. Made for a 0.4 mm nozzle, so small detail is smoothed away."""
+    cell = .2 if fine else .45
+    nx, ny = round(w / cell) + 1, round(h / cell) + 1
+    im = ImageOps.fit(image, (nx, ny), Image.LANCZOS).convert("L")
+    im = Image.blend(ImageOps.autocontrast(im, cutoff=1), ImageOps.equalize(im), .4)
+    soft = blur(np.asarray(im, float)[::-1])
+    if fine:
+        soft = blur(soft)
+    cuts = [.5 * np.quantile(soft, q) + .5 * 255 * q for q in (.25, .5, .75)]
+    full, out = m3.CrossSection.square((w, h)), []
+    inner = full
+    block = as_solid(solid(np.ones((ny - 1, nx - 1), bool), -300, soft, cell))
+    for c in cuts:
+        lighter = block.slice(float(c)).offset(-.18, m3.JoinType.Round).offset(.36, m3.JoinType.Round).offset(-.18, m3.JoinType.Round) ^ inner
+        keep = [q for q in lighter.decompose() if q.area() > .35]
+        lighter = (m3.CrossSection.batch_boolean(keep, m3.OpType.Add) if keep else m3.CrossSection()).simplify(.02)
+        out.append(inner - lighter)
+        inner = lighter
+    return out + [inner]
+
+
+def frames(scene, at, w, style, fine):
+    """Small picture frames on a leg. They print lying flat, then stand in holes where the photos were taken.
+    style "print": the picture itself, in four filaments. style "paper": a tray for a paper photo, with its number underneath."""
+    out, rim = [], 2.0
+    for f in scene.frames:
+        if "low" not in f:
+            continue
+        im = f["image"]
+        h = round(w * (.75 if im.width >= im.height else 1.25), 1)
+        room = .3 if style == "paper" else 0
+        W, H, leg = w + 2 * rim + 2 * room, h + 2 * rim + 2 * room, f["deep"] + f["clear"] + 2.5
+        box = lambda x, y, z, a, b, c: m3.Manifold.cube((a, b, c)).translate((x, y, z))
+        body = box(-W / 2, leg, 0, W, H, 2.4) + box(-2, 0, 0, 4, leg + 1, 2.4)
+        inside = (-W / 2 + rim, leg + rim)
+        if style == "paper":
+            body = body - box(*inside, .8, W - 2 * rim, H - 2 * rim, 5)
+            digit = lettering(str(f["number"]), min(8, h * .4), w, 800)
+            body = body - m3.Manifold.extrude(digit[0].translate((-digit[1] / 2, leg + rim + h * .3)), 2).translate((0, 0, .4))
+            parts = [("Picture frames", 6, as_mesh(body))]
+        else:
+            body = body - box(*inside, 1.6, w, h, 5)
+            shapes = tones(im, w, h, fine)
+            colors = [m3.Manifold.extrude(q, .4).translate((*inside, 1.6)) if not q.is_empty() else None for q in shapes]
+            if colors[0]:
+                body = body + colors[0]
+            parts = [("Frames and darkest tone", 14, as_mesh(body, 0))] + [(name, 15 + k, as_mesh(c, 0)) for k, (name, c) in enumerate(zip(("Dark tone", "Light tone", "Lightest tone"), colors[1:])) if c]
+        place = (at[0] + f["at"][0], at[1] + f["at"][1] + 1.2)
+        f["picture"] = {"key": f["key"], "at": [round(place[0] + inside[0], 2), round(place[1] - (.8 if style == "paper" else 2.0), 2), round(f["low"] + inside[1], 2)], "size": [round(W - 2 * rim, 2), round(H - 2 * rim, 2)], "number": f["number"]}
+        out.append({"name": f"Picture frame {f['number']}", "glue": True, "stand": True, "at": place, "lift": f["low"], "parts": [p for p in parts if p[2] is not None]})
+    return out
+
+
+def picture_sheet(scene, w, letter):
+    """A PDF with the photos at the size of their frames, to print on photo paper and cut out."""
+    dpi, dots = 300, lambda mm: round(mm / 25.4 * 300)
+    page = (dots(215.9), dots(279.4)) if letter else (dots(210), dots(297))
+    font = ImageFont.truetype(FONT, 34)
+    try:
+        font.set_variation_by_axes([600])
+    except OSError:
+        pass
+    pages, sheet, x, y, row = [], None, 0, 0, 0
+    for f in scene.frames:
+        if "picture" not in f:
+            continue
+        a, b = (dots(v - .2) for v in f["picture"]["size"])
+        if sheet is None or x + a > page[0] - dots(12):
+            x, y = dots(12), (y + row + dots(9)) if sheet else dots(22)
+            row = 0
+        if sheet is None or y + b > page[1] - dots(14):
+            sheet = Image.new("RGB", page, "white")
+            pages.append(sheet)
+            x, y, row = dots(12), dots(22), 0
+            ImageDraw.Draw(sheet).text((dots(12), dots(11)), "Print at 100% (no scaling), then cut along the pictures' edges. Numbers match the ones inside the frames.", fill="#444", font=font)
+        sheet.paste(ImageOps.fit(f["image"], (a, b), Image.LANCZOS).convert("RGB"), (x, y))
+        ImageDraw.Draw(sheet).text((x, y + b + 8), str(f["number"]), fill="#444", font=font)
+        x, row = x + a + dots(6), max(row, b)
+    out = io.BytesIO()
+    if pages:
+        pages[0].save(out, "PDF", resolution=dpi, save_all=True, append_images=pages[1:], quality=93)
+    return out.getvalue()
 
 
 def qr_tag(address, at):
@@ -776,6 +899,7 @@ def glued(scene, title, detail, fine, mount=None, magnet=(6, 3)):
     y = m + (STRIP if named else 0)
     edge = m3.CrossSection.square((nx * cell, ny * cell))
     scene.plant([edge.offset(-1.4, m3.JoinType.Miter)], scene.wants and scene.wants[0][3])
+    scene.hang([edge.offset(-1.4, m3.JoinType.Miter)], scene.frame[0])
     body, route = scene.carve(0, 0, nx, ny, cell, edge, fine, 1.4)             # the route stops short of the edge, to keep it whole
     w, h = scene.W + 2 * m, scene.D + m + y
     base, pieces, holes = plate(w, h, 0, scene.base), [], mounts(mount, w, h, magnet)
@@ -786,7 +910,7 @@ def glued(scene, title, detail, fine, mount=None, magnet=(6, 3)):
     if holes:
         base = as_mesh(as_solid(base) - m3.Manifold.batch_boolean(holes, m3.OpType.Add))
     parts = [("Base", 1, base)] + [(a, b, shift(c, m, y)) for a, b, c in scene.layers(body, fine)]
-    return [{"name": title or "Map", "parts": parts, "at": (0, 0)}] + strips(route, "", (m, y)) + flags(scene, (m, y), fine) + pieces
+    return [{"name": title or "Map", "parts": parts, "at": (0, 0)}] + strips(route, "", (m, y)) + flags(scene, (m, y), fine) + frames(scene, (m, y), *scene.frame, fine) + pieces
 
 
 def one_piece(scene, title, detail, fine, mount=None, magnet=(6, 3)):
@@ -922,7 +1046,9 @@ def tiled(scene, shape, tile, keys, title, detail, fine, bed, glue=False, mount=
             for k in (a, b):
                 pocket[k].append(m3.CrossSection([KEY]).offset(.12, m3.JoinType.Miter).rotate(turn - 90).translate((x, y)))
     if glue:
-        scene.plant([m3.CrossSection([p]).offset(-play - scene.gap, m3.JoinType.Miter) for p, _ in spots], scene.wants and scene.wants[0][3])
+        regions = [m3.CrossSection([p]).offset(-play - scene.gap, m3.JoinType.Miter) for p, _ in spots]
+        scene.plant(regions, scene.wants and scene.wants[0][3])
+        scene.hang(regions, scene.frame[0])
     pieces, inserts = [], []
     for n, (pts, mid) in enumerate(spots):
         lo, hi = np.min(pts, 0), np.max(pts, 0)
@@ -950,7 +1076,7 @@ def tiled(scene, shape, tile, keys, title, detail, fine, bed, glue=False, mount=
         pieces.append({"name": f"Tile {n + 1}", "grow": 0 if fine else .8, "label": str(n + 1), "at": (float(lo[0]), float(lo[1])),
                        "parts": [(a, b, shift(c, -lo[0], -lo[1])) for a, b, c in parts]})
     front = min(p["at"][1] for p in pieces) - 28
-    pieces += inserts + flags(scene, (0, 0), fine)
+    pieces += inserts + flags(scene, (0, 0), fine) + frames(scene, (0, 0), *scene.frame, fine)
     if glue and (title or detail):
         w = min(bed[0] - 20, 180, max(90, scene.W))
         pieces.append(nameplate(title, detail, w, ((scene.W - w) / 2, front), 0, fine))
