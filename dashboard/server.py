@@ -1,9 +1,9 @@
 """immichcyclist: your Strava rides on a map, with the photos you took along the way.
 
-Sign-in uses your Immich account. Photos come straight from Immich with your own sign-in,
-and only the Immich user whose rides these are can open the dashboard.
+Photos come from Immich, an Apple Photos library, or both. With Immich, sign-in uses your Immich account,
+and only the Immich user whose rides these are can open the dashboard. Without it, there's one password.
 """
-import base64, bisect, gzip, hashlib, hmac, html, io, json, math, os, re, secrets, threading, time
+import base64, bisect, gzip, hashlib, hmac, html, io, json, math, os, re, secrets, shutil, threading, time
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,9 +11,11 @@ from urllib.parse import parse_qs, quote, urlsplit
 import numpy as np
 import requests
 from PIL import Image, ImageOps
-import friends, landmarks, prints, shares, stories
+import apple, friends, landmarks, prints, shares, stories
 
-IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").rstrip("/") + "/api"
+IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").strip().rstrip("/")
+IMMICH = IMMICH and IMMICH + "/api"                                       # empty when only Apple Photos is used
+PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "") if not IMMICH else ""  # for signing in without Immich
 STATE = os.environ.get("STATE_DIR", "/state")
 WEB = os.environ.get("WEB_DIR", "/web")
 PORT = int(os.environ.get("PORT", "3033"))
@@ -29,6 +31,7 @@ lock = threading.Lock()
 sessions, failures = {}, []      # failures: (time, email)
 places = {}                       # ride id -> country
 photos = {"at": 0, "list": [], "busy": False}
+merged = {"key": None, "list": []}
 
 
 def load(name, default):
@@ -61,10 +64,27 @@ def auth(token):
     return {"Authorization": "Bearer " + token}
 
 
+def sealed(until):
+    """Proof that this dashboard gave out a sign-in. Changing the password ends every sign-in."""
+    return hmac.new(hashlib.sha256(shares.secret() + PASSWORD.encode()).digest(), until.encode(), hashlib.sha256).hexdigest()
+
+
+def right(a, b):
+    """A photo's time, corrected for a camera whose clock was off."""
+    when = a["when"]
+    for model, start, end, add in b:
+        if a["camera"].strip() == model.strip() and start <= when < end:
+            return when + add
+    return when
+
+
 def allowed(token):
     """True only for a working Immich sign-in that belongs to the owner of these rides."""
     if not token:
         return False
+    if not IMMICH:
+        until, _, mark = token.partition(".")
+        return bool(PASSWORD) and until.isdigit() and int(until) > time.time() and hmac.compare_digest(mark, sealed(until))
     with lock:
         if sessions.get(token, 0) > time.time():
             return True
@@ -78,7 +98,7 @@ def allowed(token):
 
 
 def fetch_photos(token):
-    clocks, out, page = load("dashboard.json", {}).get("clocks", []), [], 1
+    clocks, out, page = load("dashboard.json", {}).get("clocks", []), [], 1 if IMMICH else None
     while page:
         r = requests.post(IMMICH + "/search/metadata", headers=auth(token), json={"withExif": True, "withPeople": True, "size": 1000, "page": page}, timeout=120)
         r.raise_for_status()
@@ -87,15 +107,17 @@ def fetch_photos(token):
             if x.get("visibility") in ("hidden", "locked") or x.get("isTrashed"):
                 continue
             e = x.get("exifInfo") or {}
-            when = utc(x["fileCreatedAt"])
-            for model, start, end, add in clocks:
-                if e.get("model") == model and start <= when < end:
-                    when += add
+            when = right({"when": utc(x["fileCreatedAt"]), "camera": e.get("model") or ""}, clocks)
             base, ext = os.path.splitext(x["originalFileName"])
             out.append({"id": x["id"], "when": when, "lat": e.get("latitude"), "lon": e.get("longitude"), "video": x["type"] == "VIDEO", "edited": x.get("updatedAt"),
-                        "base": base.lower(), "raw": ext.lower() in RAW, "camera": e.get("model") or "",
+                        "base": base.lower(), "raw": ext.lower() in RAW, "camera": e.get("model") or "", "w": e.get("exifImageWidth") or 0, "h": e.get("exifImageHeight") or 0, "size": e.get("fileSizeInByte") or 0,
                         "people": sorted({friends.tidy(q["name"]) for q in x.get("people") or [] if q.get("name") and not q.get("isHidden")})})
         page = int(a["nextPage"]) if a.get("nextPage") else None
+    return without_raw(out)
+
+
+def without_raw(out):
+    """Leaves out a raw file that has a finished picture beside it."""
     jpgs = {}
     for p in out:
         if not p["raw"]:
@@ -105,7 +127,34 @@ def fetch_photos(token):
 
 
 def all_photos(token):
-    """Photo list, kept for 10 minutes. An older list is used while a new one loads."""
+    """Every photo, from Immich, Apple Photos or both. One that's in both counts once."""
+    own = apple.photos()
+    seen = immich_photos(token) if IMMICH else []
+    if not own:
+        return seen
+    clocks = load("dashboard.json", {}).get("clocks", [])
+    key = (id(seen), id(own), json.dumps(clocks))
+    with lock:
+        if merged["key"] == key:
+            return merged["list"]
+    out = apple.merge(seen, without_raw([dict(p, when=right(p, clocks)) for p in own]))
+    with lock:
+        merged.update(key=key, list=out, of=(seen, own))                       # "of" keeps both lists alive, so their ids stay theirs
+    return out
+
+
+def photo_of(token, id, small=False):
+    """A photo as a JPEG or WebP, wherever it's from. None if there isn't one."""
+    if apple.find(id):
+        return apple.picture(id, small)
+    if not IMMICH:
+        return None
+    r = requests.get(f"{IMMICH}/assets/{id}/thumbnail?size={'thumbnail' if small else 'preview'}", headers=auth(token), timeout=60)
+    return r.content if r.status_code == 200 else None
+
+
+def immich_photos(token):
+    """The list from Immich, kept for 10 minutes. An older list is used while a new one loads."""
     with lock:
         fresh, have = time.time() - photos["at"] < 600, bool(photos["at"])
         mine = not fresh and not photos["busy"]
@@ -248,11 +297,13 @@ def everyone(token):
     """Names to suggest: people named in Immich, and friends added here."""
     names, saved = {}, friends.load()
     try:
+        if not IMMICH:
+            raise ValueError
         r = requests.get(IMMICH + "/people", headers=auth(token), params={"size": 1000}, timeout=15)
         found = [p.get("name") for p in r.json().get("people", []) if not p.get("isHidden")] if r.status_code == 200 else []
     except (requests.RequestException, ValueError):
         found = []
-    for name in found + [n for x in saved["rides"].values() for n in x.get("with", [])]:
+    for name in found + sorted({n for p in apple.photos() for n in p["people"]}) + [n for x in saved["rides"].values() for n in x.get("with", [])]:
         if name and friends.tidy(name):
             names.setdefault(friends.tidy(name).casefold(), friends.tidy(name))
     mine = {n.casefold() for n in saved["me"]}
@@ -356,7 +407,7 @@ def ride_detail(token, id):
             i = min(max(bisect.bisect_left(T, s), 1), len(T) - 1) if len(T) > 1 else 0
             f = min(max((s - T[i - 1]) / ((T[i] - T[i - 1]) or 1), 0), 1) if i else 0
             d = D[i - 1] + f * (D[i] - D[i - 1]) if i else 0
-        shown.append({"id": p["id"], "s": round(s), "d": None if d is None else round(d), "lat": p["lat"], "lon": p["lon"], "video": p["video"], "camera": p["camera"]})
+        shown.append({"id": p["id"], "s": round(s), "d": None if d is None else round(d), "lat": p["lat"], "lon": p["lon"], "video": p["video"], "camera": p["camera"], "from": p.get("from", "immich")})
     said = stories.load()
     for p in shown:
         p["caption"] = said["photos"].get(p["id"], "")
@@ -738,8 +789,7 @@ def add_pictures(token, scene, want, page=None):
             if page:
                 data = page["photo"](id)
             else:
-                r = requests.get(f"{IMMICH}/assets/{id}/thumbnail?size=preview", headers=auth(token), timeout=30)
-                data = r.content if r.status_code == 200 else None
+                data = photo_of(token, id)
             if not data:
                 return None
             try:
@@ -848,6 +898,11 @@ def share_do(token, want):
         said = stories.load()
 
         def video(id, path):
+            if apple.find(id):
+                source = apple.movie(id)
+                if not source:
+                    raise OSError("only in iCloud")
+                return shutil.copyfile(source, path)
             with requests.get(f"{IMMICH}/assets/{id}/video/playback", headers=auth(token), stream=True, timeout=120) as r:
                 r.raise_for_status()
                 with open(path, "wb") as f:
@@ -856,9 +911,10 @@ def share_do(token, want):
         extra = {"about": stories.tidy("rides", want.get("about") or ""), "rides": said["rides"], "photos": said["photos"], "sound": bool(want.get("sound")), "video": video, "words": share_status(country)["words"]}
 
         def fetch(id):
-            r = requests.get(f"{IMMICH}/assets/{id}/thumbnail?size=preview", headers=auth(token), timeout=60)
-            r.raise_for_status()
-            return r.content
+            data = photo_of(token, id)
+            if not data:
+                raise OSError("no picture")
+            return data
         shares.start(country, ids, prints.clean(want.get("title", ""), 90) or country, bool(want.get("names")), trim, ends, photos, fetch, bool(want.get("prints")), extra)
     elif do == "publish":
         shares.publish(country)
@@ -871,6 +927,8 @@ def share_do(token, want):
 
 def signin():
     """Which ways to sign in Immich offers."""
+    if not IMMICH:
+        return {"oauth": False, "password": True, "immich": False}
     with lock:
         if signins["at"] > time.time() - 60:
             return signins["is"]
@@ -878,7 +936,7 @@ def signin():
     c = requests.get(IMMICH + "/server/config", timeout=10)
     f.raise_for_status(); c.raise_for_status()
     f, c = f.json(), c.json()
-    found = {"oauth": bool(f.get("oauth")), "password": bool(f.get("passwordLogin", True)), "button": c.get("oauthButtonText") or "Sign in with OAuth"}
+    found = {"oauth": bool(f.get("oauth")), "password": bool(f.get("passwordLogin", True)), "immich": True, "button": c.get("oauthButtonText") or "Sign in with OAuth"}
     with lock:
         signins.update({"at": time.time(), "is": found})
     return found
@@ -934,6 +992,8 @@ class Handler(BaseHTTPRequestHandler):
         """Asks Immich for its provider's sign-in address. The state and verifier stay in this browser until it comes back."""
         if "application/json" not in self.headers.get("Content-Type", ""):
             return self.send({"error": "not found"}, 404)
+        if not IMMICH:
+            return self.send({"error": "not found"}, 404)
         try:
             state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(48)
             challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
@@ -984,7 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(size)
         if self.path == "/api/logout":
             token = self.token()
-            if token:
+            if token and IMMICH:
                 with lock:
                     sessions.pop(token, None)
                 try:
@@ -1009,13 +1069,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({"error": "not found"}, 404)
         try:
             d = json.loads(body)
-            email, password = str(d["email"]).strip().lower(), str(d["password"])
+            email, password = str(d["email"]).strip().lower() if IMMICH else "", str(d["password"])
         except (ValueError, KeyError, TypeError):
-            return self.send({"error": "Enter your email and password."}, 400)
+            return self.send({"error": "Enter your email and password." if IMMICH else "Enter the password."}, 400)
         with lock:
             failures[:] = [f for f in failures if f[0] > time.time() - 300]
             if sum(f[1] == email for f in failures) >= 10 or len(failures) >= 200:
                 return self.send({"error": "Too many tries. Wait 5 minutes, then try again."}, 429)
+        if not IMMICH:
+            if len(PASSWORD) < 10:
+                return self.send({"error": "Set DASHBOARD_PASSWORD in .env to at least 10 characters, then start the dashboard again."}, 503)
+            if not hmac.compare_digest(password.encode(), PASSWORD.encode()):
+                with lock:
+                    failures.append((time.time(), email))
+                return self.send({"error": "That password isn't right."}, 401)
+            if not load("activities-0.json", {}):
+                return self.send({"error": "Your rides aren't here yet. Run the dashboard setup again to fetch them from Strava."}, 503)
+            until = str(int(time.time()) + 90 * 86400)
+            return self.send({}, extra=[self.session(until + "." + sealed(until))])
         try:
             r = requests.post(IMMICH + "/auth/login", json={"email": email, "password": password}, timeout=20)
         except requests.RequestException:
@@ -1235,7 +1306,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         try:
-            if path == "/oauth":
+            if path == "/oauth" and IMMICH:
                 return self.oauth_finish()
             if path == "/api/signin":
                 return self.send(signin(), extra=[("Cache-Control", "no-store")])
@@ -1249,7 +1320,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({"error": "sign in"}, 401)
             if path == "/api/config":
                 printer = prints.settings(os.path.join(STATE, "printer.3mf"))
-                return self.send({"immich": PUBLIC_IMMICH, "bed": printer[2] if printer else BED, "project": bool(printer), "site": PUBLIC_SITE})
+                return self.send({"immich": PUBLIC_IMMICH, "bed": printer[2] if printer else BED, "project": bool(printer), "site": PUBLIC_SITE, "notice": apple.state["problem"]})
             if path == "/api/rides":
                 return self.send(ride_list(token))
             if path == "/api/friends":
@@ -1282,6 +1353,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send(body, kind=MIME.get(ext, "application/octet-stream"), extra=[("Cache-Control", "no-cache" if name in ("index.html", "app.js", "print.js", "print.css", "share.html", "share.js", "sharing.js", "along.js", "along.css") else "max-age=604800")])
 
     def media(self, token, id, size):
+        if apple.find(id):
+            if size == "video":
+                return self.film(apple.plain_movie(id) if "plain" in urlsplit(self.path).query else apple.movie(id))
+            data = apple.picture(id, size == "thumbnail")
+            return self.send(data, kind="image/jpeg", extra=[("Cache-Control", "private, max-age=86400")]) if data else self.send({"error": "no picture"}, 404)
+        if not IMMICH:
+            return self.send({"error": "not found"}, 404)
         h = dict(auth(token), **{"Accept-Encoding": "identity"})
         if self.headers.get("Range"):
             h["Range"] = self.headers["Range"]
@@ -1308,4 +1386,5 @@ if __name__ == "__main__":
     print(f"immichcyclist is running on port {PORT}", flush=True)
     threading.Thread(target=place_rides, daemon=True).start()
     threading.Thread(target=watch_inbox, daemon=True).start()
+    threading.Thread(target=apple.watch, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

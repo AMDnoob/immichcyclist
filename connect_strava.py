@@ -16,7 +16,7 @@ try:
     token = json.load(urllib.request.urlopen("https://www.strava.com/oauth/token", data, timeout=30))
 except urllib.error.HTTPError as e:
     raise SystemExit(f"Strava refused that (error {e.code}). Codes work once, so run this again for a new one.")
-key = getpass.getpass("Immich API key (hidden): ").strip()
+key = getpass.getpass("Immich API key (hidden). If you only use Apple Photos, press Enter: ").strip()
 fd = os.open("users.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump({"strava_client_id": client, "strava_client_secret": secret, "immich_url": "http://immich-server:2283",

@@ -419,15 +419,20 @@ function view(i) {
   const p = ride.photos[i], box = $("#photo"), first = at < 0;
   at = i; box.hidden = false; $("#stage").classList.add("viewing");
   if (first) map.invalidateSize({ animate: false });
-  const missing = () => pic.replaceWith(el("p", { className: "note", textContent: "Immich hasn't made a preview of this one yet. You can still open it in Immich." }));
+  const own = p.from === "apple", missing = () => pic.replaceWith(el("p", { className: "note", textContent: own ? "This one can't be opened. It may only be in iCloud, or the drive with your Apple Photos library may not be connected." : "Immich hasn't made a preview of this one yet. You can still open it in Immich." }));
   const pic = p.video ? el("video", { controls: true, playsInline: true, poster: "/api/photo/" + p.id + "/preview", src: "/api/photo/" + p.id + "/video" }) : el("img", { src: "/api/photo/" + p.id + "/preview", alt: "Photo taken at " + clock(p.s) });
-  pic.onerror = missing;
+  pic.onerror = !own || !p.video ? missing : () => {      // iPhone videos don't play everywhere, so ask for one that does
+    const wait = el("p", { className: "note", textContent: "Converting this clip so your browser can play it. This can take a minute or two." });
+    pic.after(wait); pic.onloadeddata = () => wait.remove(); pic.src += "?plain";
+    pic.onloadedmetadata = null; pic.onerror = () => { wait.remove(); missing(); };
+  };
+  if (own && p.video) pic.onloadedmetadata = () => { if (!pic.videoWidth) pic.onerror(); };      // sound, but no picture
   const prev = el("button", { id: "prev", className: "step", onclick: () => { stop(); move(-1); } }, icon("M15 5l-7 7 7 7")), next = el("button", { id: "next", className: "step", onclick: () => { stop(); move(1); } }, icon("M9 5l7 7-7 7"));
   prev.setAttribute("aria-label", "Previous photo"); next.setAttribute("aria-label", "Next photo"); prev.hidden = i === 0; next.hidden = i === ride.photos.length - 1;
   const shut = el("button", { id: "close", onclick: () => { stop(); location.replace("#ride/" + ride.id); } }, icon("M15 5l-7 7 7 7"), "Map"); shut.firstChild.setAttribute("width", 18); shut.firstChild.setAttribute("height", 18);
   const cap = el("div", { id: "caption" }, el("strong", { textContent: clock(p.s) }));
   if (p.d != null) cap.append(el("span", { textContent: [far(p.d) + " in", ...ride.points.length > 1 ? valuesAt(p.d, ["power", "heart"]) : []].join(", ") }));
-  cap.append(el("span", { textContent: num(i + 1) + " of " + num(ride.photos.length) }), el("a", { href: (location.protocol === "https:" && immich ? immich : "http://" + location.hostname + ":2283") + "/photos/" + p.id, target: "_blank", rel: "noopener", textContent: "Open in Immich" }));
+  cap.append(el("span", { textContent: num(i + 1) + " of " + num(ride.photos.length) }), own ? el("span", { textContent: "From Apple Photos" }) : el("a", { href: (location.protocol === "https:" && immich ? immich : "http://" + location.hostname + ":2283") + "/photos/" + p.id, target: "_blank", rel: "noopener", textContent: "Open in Immich" }));
   if (p.caption) cap.prepend(el("strong", { className: "own", textContent: p.caption }));
   cap.append(el("button", { type: "button", className: "link", textContent: p.caption ? "Change the caption" : "Add a caption", onclick: () => { stop(); captioning(cap, p, i); } }));
   box.replaceChildren(pic, prev, next, shut, cap);
@@ -456,7 +461,7 @@ function drawStory(writing) {
 let along = null;
 $("#fly").onclick = async () => {
   stop(); closePhoto();
-  try { along ||= await import("/along.js?v=1"); } catch { return busy("Ride along didn't load. Reload the page to try again."); }
+  try { along ||= await import("/along.js?v=2"); } catch { return busy("Ride along didn't load. Reload the page to try again."); }
   const r = ride, P = r.points.map(p => [p[2], p[3], p[1], p[0], 0]), stat = d => r.points.length > 1 ? valuesAt(d, ["speed", "power", "heart", "temp"]).join(", ") : "";
   along.open({ name: r.name, story: r.story, points: P, shots: r.photos.filter(p => p.d != null).map(p => ({ id: p.id, src: "/api/photo/" + p.id + "/preview", small: thumb(p), film: p.video ? "/api/photo/" + p.id + "/video" : null, d: p.d, lat: p.lat, lon: p.lon, caption: p.caption, facts: [clock(p.s), far(p.d) + " in"].join(", ") })) },
     { el, far, high, say: stat });
@@ -534,6 +539,7 @@ async function ways() {
   if (!w) return;
   $("#sso").hidden = !w.oauth; $("#sso").textContent = w.button;
   $("#by-password").hidden = !w.password;
+  if (w.immich === false) { $("#login .quiet").textContent = "Enter this dashboard's password."; const f = $("#login form").email; f.closest("label").hidden = true; f.required = false; f.disabled = true; $("#login input[name=password]").focus(); }
 }
 $("#sso").onclick = async () => {
   const b = $("#sso"); b.disabled = true; $("#login-error").textContent = "";
@@ -546,7 +552,7 @@ async function start() {
   try {
     $("#login").hidden = true; $("#app").hidden = false; map.invalidateSize({ animate: false });
     busy("Matching your photos to your rides");
-    [rides, config] = await Promise.all([api("/api/rides"), api("/api/config")]); immich = config.immich; busy(); drawWhere(); $("#units").textContent = metric ? "Use miles" : "Use kilometers"; drawList(); route();
+    [rides, config] = await Promise.all([api("/api/rides"), api("/api/config")]); immich = config.immich; busy(); $("#notice").hidden = !config.notice; $("#notice").textContent = config.notice || ""; drawWhere(); $("#units").textContent = metric ? "Use miles" : "Use kilometers"; drawList(); route();
   } catch (e) { if (e.message !== "signed out") busy(e.message); }
 }
 

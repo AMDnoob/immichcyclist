@@ -18,6 +18,7 @@ services:
       - IMMICH_URL=${IMMICH_URL}
       - IMMICH_PUBLIC_URL=${IMMICH_PUBLIC_URL:-}
       - DASHBOARD_PUBLIC_URL=${DASHBOARD_PUBLIC_URL:-}
+      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-}
       - PRINTER_BED=${PRINTER_BED:-256x256}
     ports:
       - "3033:3033"
@@ -25,6 +26,7 @@ services:
       - ./state:/state:ro
       - terrain:/cache
       - ./shares:/shares
+      - ${APPLE_PHOTOS:-./no-apple-photos}:/apple:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

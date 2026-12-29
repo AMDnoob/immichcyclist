@@ -1,6 +1,6 @@
 # immichcyclist
 
-A dashboard that pulls your rides from Strava and shows them on a map with the matching photos from [Immich](https://immich.app).
+A dashboard that pulls your rides from Strava and shows them on a map with the matching photos from [Immich](https://immich.app), Apple Photos on a Mac, or both.
 
 - **Ride along.** Fly over the real landscape along your route, in 3D, stopping at your photos and clips on the way. Visitors to your public pages can do it too, one day after another.
 - **Your words.** Write a story for each ride, and captions for photos.
@@ -14,9 +14,9 @@ A dashboard that pulls your rides from Strava and shows them on a map with the m
 
 ## Set it up
 
-You need Docker, a running Immich (version 3) and a Strava account.
+You need Docker, a Strava account, and your photos in Immich (version 3), in Apple Photos on a Mac, or in both.
 
-1. Copy `.env.example` to `.env` and set `IMMICH_URL`.
+1. Copy `.env.example` to `.env` and set `IMMICH_URL`. For Apple Photos, see [below](#apple-photos).
 2. Run `python3 connect_strava.py`. It walks you through connecting Strava and writes `users.json`. The Immich API key needs `user.read`, `asset.read` and `asset.update`.
 3. Build it and fetch your rides:
 
@@ -26,7 +26,7 @@ You need Docker, a running Immich (version 3) and a Strava account.
    docker compose up -d
    ```
 
-4. Open http://localhost:3033 and sign in with your Immich account.
+4. Open http://localhost:3033 and sign in with your Immich account, or with your `DASHBOARD_PASSWORD` if you don't use Immich.
 
 ### Single sign-on
 
@@ -34,7 +34,24 @@ The dashboard uses whatever sign-on Immich is set up with, and shows its button 
 
 Strava limits how much an app can download per day, so the full routes and statistics of a long history can take a few days. Rides with photos come first.
 
+## Apple Photos
+
+The dashboard can read the library that the Photos app keeps on a Mac. It opens it read-only and never changes it. Photos and videos show up on your rides, and work in Ride along, public pages and 3D prints like the ones from Immich.
+
+1. In `.env`, set `APPLE_PHOTOS` to your library, for example `"/Users/you/Pictures/Photos Library.photoslibrary"`. If you don't use Immich, also leave `IMMICH_URL` empty and set `DASHBOARD_PASSWORD`.
+2. Run `docker compose up -d --build`. The first read takes about a minute, and new photos are added within half an hour or so.
+
+If the library can't be read, macOS may be blocking Docker. Open **System Settings**, **Privacy & Security**, **Full Disk Access**, turn on Docker, and restart it.
+
+- **Both at once.** A photo that's in Immich and Apple Photos is shown once, from Immich. They're matched by name, size, camera and time.
+- **iCloud.** If your Mac keeps only small copies, you'll see those. Videos that are only in iCloud can't play. To fix both, choose **Download Originals to this Mac** in the Photos settings.
+- **Left out:** hidden photos, screenshots, shared albums, and things sent to you that you haven't saved.
+- **After a macOS update** the library's layout can change. The dashboard then keeps showing the last good list and tells you. A newer version of [osxphotos](https://github.com/RhetTbull/osxphotos), which it uses for reading, usually fixes that: change its number in `dashboard/Dockerfile` and build again.
+- **Cameras without GPS** are placed by the time of the photo. If a camera's clock was off, or set to another time zone, add it to the `clocks` in `state/settings.json`, as described at the top of `sync/main.py`.
+
 ## Add locations to photos
+
+This part is only for Immich.
 
 ```
 docker compose run --rm sync preview
@@ -123,8 +140,8 @@ Tags stay in `shares/friends.json`. They aren't sent to Strava, and public pages
 
 ## Privacy
 
-Your routes can show where you live. Only the Immich user whose API key is in `users.json` can sign in. If you put the dashboard on the internet, use https and a strong Immich password. Never commit `users.json`, `state/` or `shares/`.
+Your routes can show where you live. Only the Immich user whose API key is in `users.json` can sign in, or whoever knows `DASHBOARD_PASSWORD` if you don't use Immich. If you put the dashboard on the internet, use https and a strong password. Never commit `users.json`, `state/` or `shares/`.
 
 ## Credits
 
-Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors. Country outlines, and lakes and rivers on large maps, from [Natural Earth](https://www.naturalearthdata.com). Terrain [© Mapterhorn](https://mapterhorn.com/attribution), or from [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), which combines [many public sources](https://github.com/tilezen/joerd/blob/master/docs/attribution.md). Satellite pictures: [EOxCloudless](https://cloudless.eox.at) by [EOX IT Services GmbH](https://eox.at) (contains modified Copernicus Sentinel data 2024), [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Maps drawn with [Leaflet](https://leafletjs.com), Ride along with [MapLibre](https://maplibre.org), 3D previews with [three.js](https://threejs.org). Clips made with [FFmpeg](https://ffmpeg.org). Not affiliated with Strava or Immich.
+Map data © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors. Country outlines, and lakes and rivers on large maps, from [Natural Earth](https://www.naturalearthdata.com). Terrain [© Mapterhorn](https://mapterhorn.com/attribution), or from [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), which combines [many public sources](https://github.com/tilezen/joerd/blob/master/docs/attribution.md). Satellite pictures: [EOxCloudless](https://cloudless.eox.at) by [EOX IT Services GmbH](https://eox.at) (contains modified Copernicus Sentinel data 2024), [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). Maps drawn with [Leaflet](https://leafletjs.com), Ride along with [MapLibre](https://maplibre.org), 3D previews with [three.js](https://threejs.org). Clips made with [FFmpeg](https://ffmpeg.org). Apple Photos libraries read with [osxphotos](https://github.com/RhetTbull/osxphotos). Not affiliated with Strava, Immich or Apple.

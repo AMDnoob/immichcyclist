@@ -135,7 +135,7 @@ export async function open(ride, tools) {
     const pic = on.film ? el("video", { src: on.film, poster: on.src, playsInline: true, muted: !sound }) : el("img", { src: on.src, alt: on.caption || "Photo " + far(on.d) + " into the ride" });
     if (on.w) { pic.width = on.w; pic.height = on.h; }
     const mine = on, over = () => { if (on === mine) leave(); };
-    if (on.film) { pic.onended = over; pic.onerror = over; pic.play().catch(() => { pic.muted = true; pic.play().catch(over); }); } else pic.onerror = over;
+    if (on.film) { pic.onended = over; pic.onerror = over; pic.onloadedmetadata = () => { if (!pic.videoWidth) over(); }; pic.play().catch(() => { pic.muted = true; pic.play().catch(over); }); } else pic.onerror = over;
     stage.replaceChildren(el("figure", {}, pic, el("figcaption", {}, on.caption ? el("strong", { textContent: on.caption }) : "", el("span", { textContent: on.facts || "" }))));
     stage.hidden = false; shown = still ? 6 : 4.2 + Math.min(8, (on.caption || "").length * .055);
     const after = stops[seen + 1]; if (after) new Image().src = after.src;

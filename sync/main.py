@@ -217,6 +217,18 @@ class Immich:
                      json={"latitude": lat, "longitude": lon}).raise_for_status()
 
 
+class NoImmich:
+    """For a dashboard that only uses Apple Photos: there are no photos to add locations to."""
+    me = "local"
+
+    def photos(self):
+        return []
+
+
+def library(cfg, user):
+    return Immich(cfg, user) if user.get("immich_api_key") else NoImmich()
+
+
 def position(track, s):
     """Where you were s seconds into the ride, or None if the recording can't say."""
     t, p = track["t"], track["p"]
@@ -360,13 +372,13 @@ def fill_routes(only_photos=False, share=0.8):
 def prepare():
     with open(USERS) as f:
         cfg = json.load(f)
-    im = Immich(cfg, cfg["users"][0])
+    im = library(cfg, cfg["users"][0])
     st = Strava(cfg, 0, cfg["users"][0])
     rides = st.rides(0)
     note_for_dashboard(im, rides, im.photos())
     n = len(load("dashboard.json", {})["with_photos"])
-    print(f"{len(rides)} activities, {n} with photos")
-    left = fill_routes(only_photos=True, share=0.95)
+    print(f"{len(rides)} activities" + (f", {n} with photos" if not isinstance(im, NoImmich) else ""))
+    left = fill_routes(only_photos=not isinstance(im, NoImmich), share=0.95)
     if left:
         print(f"Strava's 15-minute limit was reached. The last {left} downloads will happen by themselves.")
 
@@ -376,9 +388,15 @@ def run(apply):
         cfg = json.load(f)
     rows, summary = [], []
     for i, user in enumerate(cfg["users"]):
-        im = Immich(cfg, user)
+        im = library(cfg, user)
         everything = im.photos()
         photos = [x for x in everything if (x["exifInfo"] or {}).get("latitude") is None]
+        if isinstance(im, NoImmich):
+            rides = Strava(cfg, i, user).rides(i)
+            if i == 0:
+                note_for_dashboard(im, rides, [])
+            print(f"{user['name']}: {len(rides)} rides. No Immich, so there are no locations to add.")
+            continue
         print(f"{user['name']}: {len(everything)} items in Immich, {len(photos)} without a location")
         phones = {}
         for x in sorted(everything, key=lambda x: x["fileCreatedAt"]):
@@ -439,11 +457,16 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "preview"
     os.makedirs(path("gpx"), exist_ok=True)
     if mode == "serve":
-        print("Waiting for approval." if not os.path.exists(path("APPROVED")) else "Started.", flush=True)
+        try:                              # adding locations to Immich needs approval first; without Immich, nothing gets changed
+            with open(USERS) as f:
+                approved = not any(u.get("immich_api_key") for u in json.load(f)["users"])
+        except (OSError, ValueError, KeyError):
+            approved = False
+        print("Waiting for approval." if not approved and not os.path.exists(path("APPROVED")) else "Started.", flush=True)
         last = 0
         while True:
             try:
-                if os.path.exists(path("APPROVED")) and time.time() - last > EVERY:
+                if (approved or os.path.exists(path("APPROVED"))) and time.time() - last > EVERY:
                     last = time.time()
                     run(True)
                 if os.path.exists(path("dashboard.json")):

@@ -105,7 +105,7 @@ let along = null, setting = false;
 async function fly(n) {
   if (setting) return; setting = true;
   try {
-    along ||= await import("/along.js?v=1");
+    along ||= await import("/along.js?v=2");
     const r = data.rides[n], points = unfold(await get("r/" + n + ".json"));
     if (points.length < 2) return;
     history.replaceState(null, "", "#ride-" + (n + 1)); if (tab === "rides") pick(n);
