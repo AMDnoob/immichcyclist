@@ -5,6 +5,7 @@ can print it as is. Terrain heights come from Mapterhorn, or from the Terrain Ti
 """
 import io, json, math, os, re, struct, time, unicodedata, zipfile
 from concurrent.futures import ThreadPoolExecutor
+import landcover
 import manifold3d as m3
 import numpy as np
 import requests
@@ -349,14 +350,16 @@ def busiest(tracks):
 class Scene:
     """A piece of the world laid out in millimeters, ready to be cut into prints."""
 
-    def __init__(self, tracks, spots, long, width=None, depth=None, hill=None, base=BASE, outline=None, world=(), pad=None, extra=(0, 0), source=0, rim=None):
+    def __init__(self, tracks, spots, long, width=None, depth=None, hill=None, base=BASE, outline=None, world=(), pad=None, extra=(0, 0), source=0, rim=None, fixed=None, stretch=None):
         """long, width, depth: finished size in mm. extra: how much of that the frame and title take up.
-        rim: for a country, mm of water to keep around all of its land, with no part of it left out."""
+        rim: for a country, mm of water to keep around all of its land, with no part of it left out.
+        fixed: mm on the print for each meter on the ground, so several maps match. stretch: how much taller than life hills are then."""
         if not tracks:
             raise PrintError("There are no routes to print here yet.")
         self.source, self.gap = source, GAP
         self.days, self.steep, self.lakes, self.rivers, self.flags, self.wants = [], [], [], [], [], []
-        self.pictures, self.frames, self.frame, self.facing = [], [], (30, "print"), "up"                  # pictures: [(place on the map, key, image)]. facing: "up" stands on a table, "out" is for a wall
+        self.pictures, self.frames, self.frame, self.facing = [], [], (30, "print"), "up"
+        self.look, self.every, self.peaks, self.bold, self.tall = "height", None, True, RAISE, stretch or (min(10.0, max(1.0, .006 / fixed)) if fixed else None)      # look: how the land is colored and shaped                  # pictures: [(place on the map, key, image)]. facing: "up" stands on a table, "out" is for a wall
         width, depth = width and width - extra[0], depth and depth - extra[1]
         every = np.array([(lat, lon) for rings in outline for lon, lat in rings[0]] if outline else [p[:2] for t in tracks for p in t])
         lon0 = np.median(every[:, 1])
@@ -370,9 +373,14 @@ class Scene:
             room = [((width or long - extra[0]) - 2 * rim) / w if width or not depth else 9, ((depth or long - extra[1]) - 2 * rim) / h if depth or not width else 9]
             if min(room) <= 0:
                 raise PrintError("There's more water than map. Make the map bigger or the strip of water smaller.")
-            edge = rim / min(room)
+            edge = rim / (fixed or min(room))
         w, h = w + 2 * edge, h + 2 * edge
-        if width and depth:                                                    # exact size: show more land on the short side
+        if fixed:
+            w, h = max(w, h * .5, 60 / fixed), max(h, w * .4, 60 / fixed)
+            self.scale, self.W, self.D = fixed, w * fixed, h * fixed
+            if max(self.W, self.D) > long:
+                raise PrintError(f"At that scale the map would be {max(self.W, self.D):,.0f} mm long, and {long:,.0f} mm is the most for this layout. Put more distance into each {'centimeter or inch' if long > 700 else 'centimeter or inch, or use tiles'}.")
+        elif width and depth:                                                  # exact size: show more land on the short side
             self.scale = min(width / w, depth / h)
             self.W, self.D = width, depth
         else:
@@ -392,6 +400,8 @@ class Scene:
         self.spots = self.mm(spots) if len(spots) else np.zeros((0, 2))
         big = max(self.W, self.D)
         self.line = min(3.0, max(1.2, big * .0095)) if len(tracks) == 1 else min(2.2, max(1.0, big * .006))
+        if fixed:
+            self.line = 2.2                                                    # the same on every map that shares the scale
         self.wide, self.bulge = max(self.line, 2.0), max(1.9, self.line * .85)    # a route piece has to survive handling
         cell = big / 240
         ground, land = self.ground(0, 0, math.ceil(self.W / cell), math.ceil(self.D / cell), cell)
@@ -413,7 +423,7 @@ class Scene:
             self.lo = max(0, self.lo)
         self.span, big = max(hi - self.lo, 1), min(max(self.W, self.D), 260)
         true = self.span * self.scale
-        self.hill = self.wanted or float(np.clip(true * 2.4, big * .07, big * .16))
+        self.hill = true * self.tall if self.tall else self.wanted or float(np.clip(true * 2.4, big * .07, big * .16))
         self.stretch = round(float(self.hill / true), 1)
         z = self.rise(seen)                                                    # where the terrain changes color, by height
         parts = ((.5, .3), (.87, .65)) if self.sea else ((.38, .25), (.7, .5), (.93, .76))
@@ -421,6 +431,8 @@ class Scene:
 
     def rise(self, ground):
         """Heights on the ground to heights on the print, in mm."""
+        if self.tall:                                                          # the land never gets cut off at the top
+            return self.base + FLOOR + np.maximum((ground - self.lo) / self.span, 0) * self.hill
         return self.base + FLOOR + np.clip((ground - self.lo) / self.span, 0, 1.15) * self.hill
 
     def mm(self, points):
@@ -644,6 +656,9 @@ class Scene:
         ground, land = ground[more:-more, more:-more], around[more:-more, more:-more]
         coast = self.coast(around, (i - more) * cell, (j - more) * cell, cell)
         top, at = self.rise(ground), (cell, i * cell, j * cell)
+        self.at = i, j, nx, ny, cell
+        if self.look == "steps":
+            self.levels()
         gap, keep = self.gap, edge.offset(-max(self.gap / 2, inset), m3.JoinType.Miter)
         route = [(n, c, p) for n, c, g in self.groups(fine) for p in (g ^ keep).decompose() if p.area() > 8]
         pieces, slots = [], []
@@ -701,35 +716,124 @@ class Scene:
                 f["deep"] = high - f["low"]
                 if "wide" in f:                                                # clear of the land and route as they're really printed
                     (l, r), (b, t) = ([min(max(round((f["at"][k] + e * (f["wide"][k] / 2 + 1) - at[k + 1]) / cell), 0), n) for e in (-1, 1)] for k, n in ((0, nx), (1, ny)))
-                    f["clear"] = max(f["clear"], float(top[b:t + 1, l:r + 1].max()) - high + RAISE + 2)
+                    f["clear"] = max(f["clear"], float(top[b:t + 1, l:r + 1].max()) - high + self.bold + 2)
                 slots.append(m3.Manifold.extrude(foot, 1000).translate((0, 0, f["low"])))
         body = solid(untangle(land), self.base, top, *at)
         if body is None:
             return None, []
         body = as_solid(body) ^ m3.Manifold.extrude(edge if coast is None else edge ^ coast, 1000)
+        if self.look == "steps":
+            body = self.terraces(body)
         bumps = m3.CrossSection.batch_boolean([m3.CrossSection.circle(self.bulge, 32).translate(tuple(p)) for p in self.spots], m3.OpType.Add) if self.spots else None
         for (name, slot, p), bank in zip(route, banks):
             under = top[corners(cells(p))]
             low = max(self.base, math.floor((under.min() - 2) * 5) / 5) if len(under) else self.base
             post = m3.Manifold.extrude(p, 1000).translate((0, 0, low))
-            strip = as_solid(solid(untangle(bank), 0, top + RAISE, *at)) ^ post
+            strip = as_solid(solid(untangle(bank), 0, top + self.bold, *at)) ^ post
             if bumps:
-                strip = strip + (as_solid(solid(untangle(bank), 0, top + RAISE + .8, *at)) ^ m3.Manifold.extrude(p ^ bumps, 1000).translate((0, 0, low)))
+                strip = strip + (as_solid(solid(untangle(bank), 0, top + self.bold + .8, *at)) ^ m3.Manifold.extrude(p ^ bumps, 1000).translate((0, 0, low)))
             slots.append(m3.Manifold.extrude(p.offset(gap, m3.JoinType.Round), 1000).translate((0, 0, low)))
             pieces.append((name, slot, strip))
         if slots:
             body = body - m3.Manifold.batch_boolean(slots, m3.OpType.Add)
         return body, pieces
 
+    # ----- other looks -----
+    def levels(self):
+        """Round heights for contour lines or steps: ([mm on the print], meters or feet between them)."""
+        unit = 1 if self.every is None or self.every[1] else .3048
+        each = self.every[0] if self.every and self.every[0] else None
+        if not each:                                                           # about a dozen, and far enough apart to print
+            for each in (5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000):
+                n = self.span / (each * unit)
+                if n <= 13 and self.hill / max(n, 1e-9) >= 1.4:
+                    break
+        gap = each * unit
+        if self.span / gap > 60 or gap / self.span * self.hill < .5:
+            raise PrintError("Those lines or steps would be too close together to print. Put more height between them.")
+        if self.look == "steps":                                               # the route has to clear a sheet that stands half a step higher than the land
+            self.bold = max(RAISE, gap / self.span * self.hill / 2 + .6)
+        first = math.floor(self.lo / gap) + 1
+        return [float(self.rise(np.float64(k * gap))) for k in range(first, first + int(self.span * 1.15 / gap) + 1) if k * gap < self.lo + self.span * 1.15], each
+
+    def terraces(self, body):
+        """The same land as a stack of flat sheets, like a model cut from cardboard."""
+        low, tops = self.base + FLOOR, self.levels()[0]
+        tops = [low] + [t for t in tops if t > low + .5]
+        sheets = [m3.Manifold.extrude(body.slice(self.base + .02), low - self.base)]
+        for a, b in zip(tops, tops[1:]):
+            flat = body.slice((a + b) / 2).offset(-.3, m3.JoinType.Round).offset(.3, m3.JoinType.Round).simplify(.02)
+            some = [q for q in flat.decompose() if q.area() > 1]
+            if not some:
+                break
+            sheets.append(m3.Manifold.extrude(m3.CrossSection.batch_boolean(some, m3.OpType.Add), b - self.base))
+        return m3.Manifold.batch_boolean(sheets, m3.OpType.Add).translate((0, 0, self.base))
+
+    def covered(self):
+        """Forest, and bare rock with towns, as flat shapes that don't overlap, for the window being made. The rest is open land."""
+        i, j, nx, ny, cell = self.at
+        more, step = math.ceil(4 / cell), cell / self.scale
+        x, y = np.meshgrid(self.x0 + np.arange(i - more, i + nx + more + 1) * step, self.y0 + np.arange(j - more, j + ny + more + 1) * step)
+        kind = landcover.sample(*self.proj.to_latlon(x, y), step)
+        wet = np.isin(kind, landcover.WATER)
+        out, used = [], m3.CrossSection()
+        for kinds in (landcover.TOWN + landcover.ROCK + landcover.SNOW, landcover.TREES):
+            soft, dry = np.isin(kind, kinds).astype(float), (~wet).astype(float)
+            for _ in range(max(2, round(2 * (.7 / cell) ** 2))):               # speckles smaller than a nozzle can draw melt together
+                soft, dry = blur(soft), blur(dry)
+            soft = np.where(dry > .02, soft / np.maximum(dry, .02), 0)         # water takes no side, so colors reach the shore
+            block = as_solid(solid(np.ones((soft.shape[0] - 1, soft.shape[1] - 1), bool), -1, soft * 100, cell, (i - more) * cell, (j - more) * cell))
+            flat = block.slice(50.0)
+            flat = (flat - used).offset(-.4, m3.JoinType.Round).offset(.8, m3.JoinType.Round).offset(-.4, m3.JoinType.Round).simplify(.03) - used
+            rings = [np.asarray(q).tolist() for q in flat.to_polygons()]
+            rings = [q for q in rings if area(q) > 1.6 or area(q) < -2]
+            flat = m3.CrossSection(rings) if rings else m3.CrossSection()
+            out.append(flat)
+            used = used + flat
+        return out
+
+    def by_cover(self, body):
+        pale, trees = self.covered()
+        first = 2 if self.sea else 1
+        column = lambda flat: m3.Manifold.extrude(flat, 1000)
+        top = None
+        if self.peaks:                                                         # above this, the highest land is shown as bare rock
+            body, top = body.trim_by_plane((0, 0, -1), -self.steps[-1]), body.trim_by_plane((0, 0, 1), self.steps[-1])
+        wood = body ^ column(trees) if not trees.is_empty() else None
+        bare = body ^ column(pale) if not pale.is_empty() else None
+        rest = body - column(trees + pale)
+        if top is not None and self.sea:
+            bare = top if bare is None else bare + top
+        parts = [("Open land", first, rest), ("Forest", first + 1, wood), ("Towns, rock and peaks" if self.sea else "Towns and rock", first + 2, bare)] + ([("Highest peaks", 4, top)] if top is not None and not self.sea else [])
+        return [(n, c, g) for n, c, g in ((n, c, as_mesh(s, .25)) for n, c, s in parts if s is not None) if g]
+
+    def by_lines(self, body):
+        first, out = 2 if self.sea else 1, []
+        block = lambda z: m3.Manifold.cube((20000, 20000, .24)).translate((-10000, -10000, z - .12))
+        lines = m3.Manifold.batch_boolean([block(z) for z in self.levels()[0]], m3.OpType.Add)
+        for name, slot, s in (("Land", first, body - lines), ("Contour lines", first + 1, body ^ lines)):
+            got = as_mesh(s, .005 if slot > first else .05)
+            if got:
+                out.append((name, slot, got))
+        return out
+
     def layers(self, body, fine):
         """The terrain cut into its colors: [(name, slot, mesh)]. The cuts are level, so a print changes color only a few times."""
+        if self.look == "cover":
+            return self.by_cover(body.simplify(.012 if fine else .03))
+        if self.look == "lines":
+            return self.by_lines(body.simplify(.012 if fine else .03))
+        if self.look == "steps":                                               # colors change where a sheet ends
+            tops = [self.base + FLOOR] + self.levels()[0]
+            self.cuts = [min(tops, key=lambda t: abs(t - s)) + .01 for s in self.steps]
         names = ["Lowland", "Hills", "Peaks"] if self.sea else ["Lowland", "Hills", "Mountains", "Peaks"]
+        cuts = self.cuts if self.look == "steps" else self.steps
         body = body.simplify(.012 if fine else .03)
         out, low = [], None
         for k, name in enumerate(names):
             part = body if low is None else body.trim_by_plane((0, 0, 1), low)
-            if k < len(self.steps):
-                part, low = part.trim_by_plane((0, 0, -1), -self.steps[k]), self.steps[k]
+            if k < len(cuts):
+                part, low = part.trim_by_plane((0, 0, -1), -cuts[k]), cuts[k]
             got = as_mesh(part, .05)
             if got:
                 out.append((name, k + (2 if self.sea else 1), got))
@@ -1290,7 +1394,7 @@ def pack(pieces, bed, tower=TOWER):
 
 def as_preview(pieces, info):
     """For the 3D view in the browser: a JSON header, then each part's corners and triangles."""
-    body, head, lo, hi = [], {"parts": [], "labels": [], **info}, [], []
+    body, head, lo, hi, far = [], {"parts": [], "labels": [], **info}, [], [], []
     for piece in pieces:
         if piece["at"] is None:
             continue
@@ -1305,10 +1409,12 @@ def as_preview(pieces, info):
         for name, slot, (v, f) in piece["parts"]:
             if piece.get("stand"):                                             # printed lying down, shown upright
                 v = np.stack([v[:, 0], -v[:, 2], v[:, 1]], 1)
+            far += [v.min(0) + (x, y, z), v.max(0) + (x, y, z)]
             body += [(v + (x, y, z)).astype("<f4").tobytes(), f.astype("<u4").tobytes()]
             head["parts"].append({"name": name, "slot": slot, "corners": len(v), "triangles": len(f)})
     lo, hi = np.min(lo, 0), np.max(hi, 0)
     head["from"], head["size"] = lo.round(2).tolist(), (hi - lo).round(1).tolist()
+    head["whole"] = (np.max(far, 0) - np.minimum(np.min(far, 0), 0)).round(1).tolist()      # with flags, frames and a loose title plaque
     h = json.dumps(head).encode()
     h += b" " * (-len(h) % 4)
     return struct.pack("<I", len(h)) + h + b"".join(body)

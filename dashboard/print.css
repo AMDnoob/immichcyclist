@@ -3,7 +3,11 @@
 #view { position: relative; min-width: 0; min-height: 0; }
 #view canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
 #view canvas:active { cursor: grabbing; }
-#view p { position: absolute; left: 24px; bottom: 16px; margin: 0; color: var(--slate); max-width: calc(100% - 48px); }
+#about { position: absolute; left: 24px; bottom: 16px; max-width: calc(100% - 48px); pointer-events: none; }
+#space { font-size: 21px; font-weight: 800; letter-spacing: -.01em; }
+#view p { margin: 2px 0 0; color: var(--slate); max-width: 90ch; }
+#view #beside-box { position: absolute; left: 24px; top: 18px; display: flex; align-items: center; gap: 8px; font-weight: 650; }
+#view #beside-box[hidden] { display: none; }
 #state { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; font-weight: 650; pointer-events: none; }
 #print form { background: var(--white); border-left: 1px solid var(--line); padding: 20px 22px; overflow-y: auto; display: flex; flex-direction: column; gap: 18px; }
 #print h2 { margin: 0; font-size: 23px; font-weight: 850; letter-spacing: -.01em; line-height: 1.2; }
@@ -41,9 +45,16 @@
 #print .grid label:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 2px; }
 @media (max-width: 800px) {
   #print { grid-template-columns: minmax(0, 1fr); grid-template-rows: 44vh minmax(0, 1fr); }
+  #about { left: 0; right: 0; bottom: 0; max-width: none; padding: 6px 14px 8px; background: rgb(255 255 255 / .86); }
+  #space { font-size: 17px; }
+  #view p { font-size: 12.5px; max-height: 4.2em; overflow: hidden; }
+  #view #beside-box { left: 14px; top: 10px; font-size: 13.5px; }
   #print form { border-left: 0; border-top: 1px solid var(--line); padding: 16px; }
 }
-#print select[name=facing] { display: block; width: 100%; margin-top: 6px; padding: 9px 8px; border: 1.5px solid var(--line); border-radius: 4px; background: var(--white); font: inherit; font-size: 15px; color: inherit; }
+#print .looks > label.mm > :first-child { flex: 1; }
+#print #undo { margin-top: 10px; text-align: left; }
+#print #beside { padding: 7px 8px; border: 1.5px solid var(--line); border-radius: 4px; background: var(--white); font: inherit; color: inherit; }
+#print select[name=facing], #print select[name=theme] { display: block; width: 100%; margin-top: 6px; padding: 9px 8px; border: 1.5px solid var(--line); border-radius: 4px; background: var(--white); font: inherit; font-size: 15px; color: inherit; }
 #print .pictures { display: grid; gap: 12px; }
 #print .pictures[hidden] { display: none; }
 #print .whole { margin: 0 0 8px 27px; }

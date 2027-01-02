@@ -19,6 +19,6 @@ ADD --checksum=sha256:2d036f53dedec578001c5c30c2959ee7d4eebc1306900fa4367c49929e
 ADD --checksum=sha256:bb854a900ecbd3b408df46d5e16e3e0f974ba55993f9d8b5c26e855273c0905a https://raw.githubusercontent.com/nvkelso/natural-earth-vector/v5.1.2/geojson/ne_10m_rivers_lake_centerlines.geojson /web/rivers.geojson
 RUN chmod 644 /web/*.geojson
 COPY index.html app.js print.js print.css sharing.js share.html share.js along.js along.css settings.js comments.js /web/
-COPY server.py prints.py shares.py friends.py landmarks.py stories.py comments.py apple.py apple_read.py copying.py riders.py /app/
+COPY server.py prints.py shares.py friends.py landmarks.py landcover.py stories.py comments.py apple.py apple_read.py copying.py riders.py /app/
 EXPOSE 3033
 CMD ["python", "-u", "/app/server.py"]

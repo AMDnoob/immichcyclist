@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 import numpy as np
 import requests
 from PIL import Image, ImageOps
-import apple, comments, copying, friends, landmarks, prints, riders, shares, stories
+import apple, comments, copying, landcover, friends, landmarks, prints, riders, shares, stories
 
 IMMICH = os.environ.get("IMMICH_URL", "http://immich-server:2283").strip().rstrip("/")
 IMMICH = IMMICH and IMMICH + "/api"                                       # empty when only Apple Photos is used
@@ -689,6 +689,11 @@ def build_print(token, want, source, page=None):
     mount = mount if mount in ("magnets", "wall") and want.get("style") != "profile" else None
     glue = want.get("color") == "glue" and want.get("style") != "profile"      # four-color terrain, with the route and title made to glue in
     base = max(number("base", 1.2, 20, prints.BASE), 5 if keys else 1.6 if cut else 1.2, {"magnets": magnet[1] + (1.8 if glue else 1), "wall": 6.2}.get(mount, 0))
+    fixed = .01 / number("km", .05, 500, 5) if want.get("by") == "scale" and want.get("style") != "profile" else None      # km on the ground for each cm of print -> mm for each meter
+    if fixed:
+        long, width, depth, hill = most, None, None, None
+    sized = {"fixed": fixed, "stretch": number("stretch", 1, 20) if fixed else None}
+    look = want.get("look") if glue and want.get("look") in ("cover", "lines", "steps") else "height"
     if page:
         long, width, depth = min(long, 800), width and min(width, 800), depth and min(depth, 800)
     printer = None if page else prints.settings(os.path.join(STATE, "printer.3mf"))      # its settings are the owner's
@@ -717,7 +722,7 @@ def build_print(token, want, source, page=None):
             tracks, days = [t for _, t in routes], False
             lats, lons = [p[0] for t in tracks for p in t] or [0], [p[1] for t in tracks for p in t] or [0]
             near = close_to(lats, lons)
-            scene = prints.Scene(tracks, [(p["lat"], p["lon"]) for p in spots if p["lat"] is not None], long, width, depth, hill, base, None, near, extra=extra, source=source)
+            scene = prints.Scene(tracks, [(p["lat"], p["lon"]) for p in spots if p["lat"] is not None], long, width, depth, hill, base, None, near, extra=extra, source=source, **sized)
     elif kind == "country":
         where = page["country"] if page else str(want["country"])
         ids = {r["id"] for r in ride_list(token) if r["photos"]} if want.get("show") == "photos" and not page else None
@@ -747,7 +752,7 @@ def build_print(token, want, source, page=None):
                     spots.append((p["lat"], p["lon"]))
         lats, lons = [p[0] for t in tracks for p in t], [p[1] for t in tracks for p in t]
         near = close_to(lats, lons)
-        scene = prints.Scene(tracks, spots, long, width, depth, hill, base, outline, near, extra=extra, source=source, rim=number("rim", 0, 60, 8) if outline and want.get("every") else None)
+        scene = prints.Scene(tracks, spots, long, width, depth, hill, base, outline, near, extra=extra, source=source, rim=number("rim", 0, 60, 8) if outline and want.get("every") else None, **sized)
         shown = {id(t) for t in tracks}
         routes = [(k, t) for k, t in routes if id(t) in shown]
     elif kind == "test":
@@ -757,14 +762,25 @@ def build_print(token, want, source, page=None):
         raise ValueError
     if scene:
         scene.gap = number("gap", .05, .6, prints.GAP)
+        scene.look, scene.peaks, scene.every = look, want.get("peaks") is not False, (number("step", 1, 5000), bool(want.get("metric")))
         if glue:
             dress(scene, want, routes, rides, days, steep, info, form, page)
             style = add_pictures(token, scene, want, page)
-        if cut:
-            pieces, more = prints.tiled(scene, cut, tile, keys, title, detail, fine, bed, glue, mount, magnet)
-            info.update(more)
-        else:
-            pieces = (prints.glued if glue else prints.one_piece)(scene, title, detail, fine, mount, magnet)
+        for again in (False, True):
+            try:
+                if cut:
+                    pieces, more = prints.tiled(scene, cut, tile, keys, title, detail, fine, bed, glue, mount, magnet)
+                    info.update(more)
+                else:
+                    pieces = (prints.glued if glue else prints.one_piece)(scene, title, detail, fine, mount, magnet)
+                break
+            except landcover.CoverDown:
+                if form != "preview" or again:
+                    raise prints.PrintError("The map of forests and fields couldn't be downloaded. Try again in a few minutes, or choose another look.")
+                scene.look, info["uncovered"] = "height", True                 # the preview still shows the shape
+        info.update(look=scene.look, meters=round(1 / scene.scale, 3), bed=[round(v) for v in bed])
+        if scene.look in ("lines", "steps"):
+            info["step"] = scene.levels()[1]
         info.update(hill=round(scene.hill, 1), stretch=scene.stretch, base=base, rides=len(tracks), sea=scene.sea, source="Mapterhorn" if prints.SOURCES[source][0] else "Terrain Tiles")
         if glue and want.get("qr"):
             address = str(want.get("address", "")).strip()
@@ -781,19 +797,20 @@ def build_print(token, want, source, page=None):
     for p in pieces:
         slot = p["parts"][0][1]
         groups["terrain" if not p.get("glue") else "picture frames" if slot > 13 else "days" if slot > 9 else "lakes" if slot > 8 else "route and title"].append(p)
-    groups, tower = [(k, g) for k, g in groups.items() if g], 0 if glue or kind == "test" else prints.TOWER     # level color changes don't need a prime tower
+    groups = [(k, g) for k, g in groups.items() if g]
+    busy = not glue and kind != "test" or bool(scene and scene.look == "cover")    # level color changes don't need a prime tower. Forests and fields change on nearly every layer
 
     def plated(g):
         """Loose pieces go on a plate for each color, so nothing swaps filament but the lettering."""
         if not g[0].get("glue"):
-            return prints.pack(g, bed, tower)
+            return prints.pack(g, bed, prints.TOWER if busy else 0)
         color = lambda p: 6 if p["parts"][0][1] == 7 else p["parts"][0][1]
-        return [x for c in sorted(set(map(color, g))) for x in prints.pack([p for p in g if color(p) == c], bed, tower)]
+        return [x for c in sorted(set(map(color, g))) for x in prints.pack([p for p in g if color(p) == c], bed, 0)]
     name = re.sub(r"[^\w\- ]+", "", title or "ride").strip()[:60] or "ride"
     if form == "preview":
         try:
-            plates = [p for _, g in groups for p in plated(g)]
-            info.update(plates=len(plates), tower=glue or all(t for _, t in plates))
+            plates = [(g[0].get("glue"), *p) for _, g in groups for p in plated(g)]
+            info.update(plates=len(plates), tower=not busy or all(t for glued, _, t in plates if not glued))
         except prints.PrintError as e:
             info["problem"] = str(e)
         return prints.as_preview(pieces, info), "application/octet-stream", name

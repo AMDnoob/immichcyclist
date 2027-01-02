@@ -307,7 +307,7 @@ $("#all").onclick = () => save(data.title, data.rides.map(r => ({ name: r.name, 
 /* ---------- 3D prints ---------- */
 let printPage = null;
 async function print3d(subject) {
-  try { printPage ||= await import("/print.js?v=12"); } catch { return alert("The 3D preview didn't load. Reload the page to try again."); }
+  try { printPage ||= await import("/print.js?v=13"); } catch { return alert("The 3D preview didn't load. Reload the page to try again."); }
   printPage.open(subject, { el, num, far, high, metric, the: c => c, day: () => "", country: data.country, config: { bed: [256, 256] }, picture: (id, small) => photo([id], small),
     shared: { print: base + "/print" + (draft ? "?draft" : ""), page: location.origin + base } });
 }

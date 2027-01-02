@@ -82,6 +82,19 @@ Open a ride, or pick a country, and choose **Make a 3D print**. The 3MF file kee
 
 **Lakes, rivers and flags.** Lakes are flat pieces that sit level with the shore, and rivers are grooves. Small flags stand in holes beside the route, with the name and height of each pass you rode over. Maps wider than 600 km show only the world's larger lakes and rivers, and no passes.
 
+**How the land looks.** There are four ways:
+
+- **Forests, fields and towns** colors open land, forest, and towns with bare rock, like the maps people make with [TrailPrint3D](https://www.trailprint3d.com). It can show the highest land as bare peaks too. Colors change on nearly every layer, so this suits printers with several toolheads best.
+- **Bands of color by height** changes color only a few times in the whole print.
+- **Contour lines** puts thin lines at round heights on land of one color.
+- **Flat steps** makes the land look like stacked cardboard.
+
+Pick a color theme, or change any single filament. Your changes are kept for each theme. Forests and fields come from [ESA WorldCover](https://worldcover2021.esa.int) 2021 (CC BY 4.0: © ESA WorldCover project / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium). The dashboard downloads only the pieces it needs from ESA's public files on AWS, and keeps them in the `terrain` volume. If you sell or share prints, credit ESA WorldCover. To use a copy of your own, set `LANDCOVER_URL`, with `{name}` where the tile's name goes.
+
+**How big it is.** The preview shows the size along two sides, and something familiar beside the map: a phone, a sheet of paper, a dinner plate or a road bike wheel.
+
+**Matching scales.** Printing a whole country puts all its rides on one map, at one scale. Single rides are normally each made to fit the size you ask for, so their scales differ. Choose **By scale, so different rides match** under Size and use the same numbers for each, and they'll match each other, and a country map made with those numbers.
+
 **The whole country.** With **Leave no part out, and keep some water around it** ticked, the map takes in the small islands near the coast, keeps at least the strip of water you ask for (8 mm to start with), and keeps every tile that has land or that strip on it. If square tiles would then lack only a corner or two, those are filled in with water. Territories far from the coast stay out, and so do islands too small to print. Untick it to save filament: tiles with hardly any land are then left out.
 
 **Picture frames.** Up to 12 small frames stand on the map where the photos were taken. Pick the photos yourself, or keep the suggested ones. They come in two kinds:

@@ -5,12 +5,25 @@ let opener_ = null, box = null, scene, camera, renderer, model, tools, subject, 
 let hung = false, faced = false;           // whether the map hangs, and whether you chose how pictures face
 const MOST = 12;                          // picture frames on one print
 // Filaments by slot for each kind of print. 5 to 8 are the route and title pieces, 9 the lakes, 10 to 13 the days and 14 to 17 the four tones of printed pictures. Each group has a file of its own.
-const glue = { 5: "#e2622a", 6: "#2b2b2b", 7: "#f1eee6", 8: "#b3202a", 9: "#3f86c4", 10: "#e2622a", 11: "#f2b632", 12: "#8a3ffc", 13: "#d6336c", 14: "#2b2b2b", 15: "#6b4a35", 16: "#c3a27c", 17: "#f1eee6" }, sets = {
-  plain: { 1: "#2f5f8a", 2: "#84a35c", 3: "#e2622a", 4: "#ffffff" },
-  land: { 1: "#5f8f4a", 2: "#c8a877", 3: "#7a5743", 4: "#f1eee6", ...glue },
-  sea: { 1: "#2f5f8a", 2: "#5f8f4a", 3: "#c8a877", 4: "#f1eee6", ...glue } };
-try { const old = JSON.parse(localStorage.getItem("tint-sets") || "{}"); for (const k in sets) Object.assign(sets[k], old[k]); } catch {}
-let tints = sets.land;
+const glue = { 5: "#e2622a", 6: "#2b2b2b", 7: "#f1eee6", 8: "#b3202a", 9: "#3f86c4", 10: "#e2622a", 11: "#f2b632", 12: "#8a3ffc", 13: "#d6336c", 14: "#2b2b2b", 15: "#6b4a35", 16: "#c3a27c", 17: "#f1eee6" };
+// Color themes. bands: the land from low to high. cover: open land, forest, towns and rock, highest peaks. lines: the land and its contour lines.
+const THEMES = {
+  alpine: { name: "Alpine: olive, dark green and gray", water: "#2f55b8", bands: ["#9a9f45", "#55683a", "#a8acae", "#f4f4f1"], cover: ["#9a9f45", "#4a5b32", "#b4b7b8", "#f4f4f1"], lines: ["#8d9a4a", "#f4f4f1"], route: "#d3262a", steep: "#f2b632", lake: "#2f55b8" },
+  classic: { name: "Meadow: green, tan and white", water: "#2f5f8a", bands: ["#5f8f4a", "#c8a877", "#7a5743", "#f1eee6"], cover: ["#c8a877", "#5f8f4a", "#f1eee6", "#ffffff"], lines: ["#5f8f4a", "#f1eee6"], route: "#e2622a", steep: "#b3202a", lake: "#3f86c4" },
+  desert: { name: "Desert: sand, clay and rust", water: "#3d8a94", bands: ["#e3c38f", "#c98f57", "#9b5a3a", "#f3e6cf"], cover: ["#dcb57d", "#8c8350", "#b26f48", "#f3e6cf"], lines: ["#d2a068", "#7b432b"], route: "#2b2b2b", steep: "#b3202a", lake: "#3d8a94" },
+  winter: { name: "Winter: white, slate and pine", water: "#5d83a3", bands: ["#c3cdd2", "#e3e8ea", "#98a6ae", "#ffffff"], cover: ["#eef1f1", "#35503f", "#a3aeb4", "#ffffff"], lines: ["#eef1f1", "#35506b"], route: "#d3262a", steep: "#f2b632", lake: "#5d83a3" },
+  night: { name: "Night: charcoal and gray, bright route", water: "#16191d", bands: ["#3b4046", "#666d74", "#9aa1a7", "#dfe2e4"], cover: ["#6c737a", "#3b4046", "#b9bec2", "#eceeef"], lines: ["#3b4046", "#c9cdd0"], route: "#f2b632", steep: "#e2622a", lake: "#16191d" } };
+let mine_ = {}; try { mine_ = JSON.parse(localStorage.getItem("tints-by-theme") || "{}"); } catch {}
+// The filaments for a kind of print: {slot: color}, with your own changes to them
+function tintsFor(head, theme) {
+  const T = THEMES[theme] || THEMES.alpine, C = T[head.look === "cover" ? "cover" : head.look === "lines" ? "lines" : "bands"], bands = head.look === "cover" || head.look === "lines" ? C : head.sea ? [C[0], C[1], C[3]] : C;
+  const set = !head.glue ? { 1: "#2f5f8a", 2: "#84a35c", 3: "#e2622a", 4: "#ffffff" } : { ...glue, 5: T.route, 8: T.steep, 9: T.lake, ...Object.fromEntries((head.sea ? [T.water, ...bands] : bands).map((c, k) => [k + 1, c]).filter(([k]) => k < 5)) };
+  tintKey = [head.glue ? theme : "plain", head.look, head.sea ? "sea" : "land"].join(" ");
+  return { ...set, ...mine_[tintKey] };
+}
+let tintKey = "", tints = { 1: "#2f5f8a", 2: "#84a35c", 3: "#e2622a", 4: "#ffffff", ...glue }, last = null;
+// Things everyone knows the size of, lying beside the map: width, depth, and how round the corners are, in mm
+const THINGS = { paper: letter => letter ? ["A sheet of paper", 215.9, 279.4, 0] : ["A sheet of paper (A4)", 210, 297, 0], phone: () => ["A phone", 72, 148, 9], plate: () => ["A dinner plate", 270, 270, 135], wheel: () => ["A road bike wheel", 678, 678, 339] };
 
 export function close() {
   if (!box) return;
@@ -59,15 +72,26 @@ export function open(what, helpers) {
     group("tiles", size("tile", "Tile width, flat to flat", 40, 400, 100),
       el("label", { className: "pick" }, el("input", { type: "checkbox", name: "keys", checked: true }), "Hidden keys to line up the tiles (plate at least 5 mm)"),
       el("p", { className: "small", textContent: "The keys are small bow ties that print with the tiles. Lay them on the table, then lower the tiles over them. Each one sits in pockets under two neighboring tiles, so nothing shows from above. Tile numbers are underneath too." }))));
+  const big = tools.metric ? ["cm", "km", 1] : ["inch", "mi", 1.609344 / 2.54];       // the scale in your units, and how many km per cm one of them is
   form.append(el("fieldset", {}, el("legend", { textContent: "Size" }),
-    group("map", size("long", "Longest side", 60, 1500, 180), size("width", "Width", 40, 1500, null), size("depth", "Depth", 40, 1500, null),
-      size("hill", "Tallest hill", 1, 150, null), size("base", "Plate under the land", 1.2, 20, null),
+    group("map", pick("by", "size", "By length", true), pick("by", "scale", "By scale, so different rides match", false),
+      group("byscale", el("label", { className: "mm" }, el("span", { textContent: `1 ${big[0]} on the print is` }), el("span", {}, el("input", { type: "number", name: "km", min: .05, max: 500, step: "any", inputMode: "decimal", value: saved("print-scale-" + big[0], 5) }), " " + big[1])),
+        el("label", { className: "mm" }, el("span", { textContent: "Hills taller than life" }), el("span", {}, el("input", { type: "number", name: "stretch", min: 1, max: 20, step: "any", inputMode: "decimal", value: saved("print-stretch", "") }), " x")),
+        el("p", { className: "small", textContent: (subject.kind === "country" ? "Print single rides with these same numbers, and they match this map." : "Use the same numbers for every ride, and they match like parts of one board. To have all your rides on a single board, print the whole country instead.") + " The numbers stay filled in for next time." }))),
+    group("map bylength", size("long", "Longest side", 60, 1500, 180), size("width", "Width", 40, 1500, null), size("depth", "Depth", 40, 1500, null),
+      size("hill", "Tallest hill", 1, 150, null)), group("map", size("base", "Plate under the land", 1.2, 20, null),
       el("p", { className: "small", id: "auto" })),
     group("plaque", size("pwidth", "Width", 60, 600, 180), size("height", "Height", 35, 400, null), size("thick", "Thickness", 3, 60, 11))));
   const tick = (name, text, checked) => el("label", { className: "pick" }, el("input", { type: "checkbox", name, checked }), text);
   form.append(el("fieldset", { className: "map" }, el("legend", { textContent: "Color" }),
     pick("color", "glue", "Four-color terrain, with the route and title as pieces to glue in", true),
     pick("color", "plain", "One-color terrain, with the route and title printed in", false),
+    group("looks", el("span", { className: "name also", textContent: "How the land looks" }),
+      pick("look", "cover", "Forests, fields and towns", true), pick("look", "height", "Bands of color by height", false), pick("look", "lines", "Contour lines, like a hiking map", false), pick("look", "steps", "Flat steps, like stacked cardboard", false),
+      el("label", { className: "pick", id: "peaks" }, el("input", { type: "checkbox", name: "peaks", checked: true }), "Show the highest land as bare peaks"),
+      el("label", { className: "mm", id: "step" }, el("span", {}), el("span", {}, el("input", { type: "number", name: "step", min: 1, max: 5000, step: "any", inputMode: "decimal", value: "" }), tools.metric ? " m" : " ft")),
+      el("p", { className: "small", id: "look-say" }),
+      el("label", {}, el("span", { className: "name also", textContent: "Colors" }), el("select", { name: "theme" }, ...Object.entries(THEMES).map(([k, t]) => el("option", { value: k, textContent: t.name }))))),
     setup.project ? el("label", { className: "pick", id: "smooth" }, el("input", { type: "checkbox", name: "smooth", checked: true }), "Fine 0.12 mm layers: smoother hills, slower print") : ""));
   // Shared pages don't say which day a ride was, so there it's a color for each ride
   const dates = subject.kind !== "country" ? 1 : tools.shared ? subject.rides.length : new Set(subject.rides.map(x => (x.local || "").slice(0, 10))).size;
@@ -94,6 +118,7 @@ export function open(what, helpers) {
   if (setup.bed && !setup.project) form.append(el("fieldset", {}, el("legend", { textContent: "Your printer bed" }),
     size("bedx", "Width", 100, 1000, saved("bedx", setup.bed[0])), size("bedy", "Depth", 100, 1000, saved("bedy", setup.bed[1]))));
   if (subject.kind === "country" || r.photos.length) form.append(el("label", { className: "pick" }, el("input", { type: "checkbox", name: "photos", checked: subject.kind === "ride" }), tools.shared ? "Mark where photos were taken" : "Mark where you took photos"));
+  form.elements.theme.value = THEMES[saved("print-theme", "")] ? saved("print-theme", "") : "alpine";
   form.append(el("fieldset", { id: "slots" }));
   form.append(el("div", { className: "get" },
     el("button", { className: "main-button", type: "submit", textContent: "Download 3MF, for color printing" }),
@@ -113,6 +138,11 @@ export function open(what, helpers) {
   form.addEventListener("input", e => { if (e.target.name === "facing") faced = true;
     const f = form.elements, n = e.target.name;
     if (e.target.type === "color") return;
+    if (n === "theme") {                                                       // only the colors change, so the model can stay
+      try { localStorage.setItem("print-theme", e.target.value); } catch {}
+      return paint();
+    }
+    if (n === "km" || n === "stretch") try { localStorage.setItem(n === "km" ? "print-scale-" + big[0] : "print-stretch", e.target.value); } catch {}
     if (n === "layout") {                                                      // tiles are for bigger maps, so start them bigger
       if (f.long.value === "180" && f.layout.value !== "one") f.long.value = 400;
       else if (f.long.value === "400" && f.layout.value === "one") f.long.value = 180;
@@ -124,7 +154,10 @@ export function open(what, helpers) {
 
   const canvas = el("canvas", { tabIndex: 0 });
   canvas.setAttribute("role", "img"); canvas.setAttribute("aria-label", "Preview of the print. Drag to turn it.");
-  box = el("div", { id: "print" }, el("div", { id: "view" }, canvas, el("div", { id: "state", role: "status" }), el("p", {})), form);
+  box = el("div", { id: "print" }, el("div", { id: "view" }, canvas, el("label", { id: "beside-box" }, el("span", { textContent: "Beside it" }), el("select", { id: "beside", onchange: () => { try { localStorage.setItem("print-beside", box.querySelector("#beside").value); } catch {} if (model && last && !model.userData.stands) { measure(last, last.size[0], last.size[1]); turn.far = 0; draw(); } } },
+    ...[["auto", "Something familiar"], ["paper", "A sheet of paper"], ["phone", "A phone"], ["plate", "A dinner plate"], ["wheel", "A road bike wheel"], ["none", "Nothing"]].map(([value, textContent]) => el("option", { value, textContent })))),
+    el("div", { id: "state", role: "status" }), el("div", { id: "about" }, el("strong", { id: "space" }), el("p", {}))), form);
+  box.querySelector("#beside").value = ["paper", "phone", "plate", "wheel", "none"].includes(saved("print-beside", "")) ? saved("print-beside", "") : "auto";
   box.setAttribute("role", "dialog"); box.setAttribute("aria-modal", "true"); box.setAttribute("aria-label", "Make a 3D print");
   document.body.append(box);
   show(); findAlbums();
@@ -185,6 +218,12 @@ function show() {
   f.querySelector(".tiles .mm span").textContent = f.elements.layout.value === "square" ? "Tile width, at most" : "Tile width, flat to flat";
   const e = f.elements, glued = e.color.value === "glue", s = f.querySelector("#smooth"); if (s) s.hidden = !glued;
   for (const x of f.querySelectorAll(".glued")) x.hidden = flat || !glued;
+  const look = e.look.value, scaled = e.by.value === "scale";
+  f.querySelector(".looks").hidden = !glued; f.querySelector("#peaks").hidden = look !== "cover"; f.querySelector("#step").hidden = look !== "lines" && look !== "steps";
+  f.querySelector("#step span").textContent = look === "steps" ? "Each step is" : "A line every";
+  f.querySelector("#look-say").textContent = look === "cover" ? "Colors change on nearly every layer. That's quick on a printer with several toolheads. With one nozzle that swaps filament, it's slow and wastes a lot, so bands by height suit it better."
+    : look === "height" ? "Colors change only a few times in the whole print." : look === "lines" ? "Two colors for the land. Flat ground can show wide patches where a line runs through it." : "Flat tops print cleanly without fine layers. Colors change only a few times.";
+  f.querySelector(".byscale").hidden = !scaled; f.querySelector(".bylength").hidden = flat || scaled;
   const whole = f.querySelector(".whole"); if (whole) { whole.hidden = e.area.value !== "whole"; e.rim.closest("label").hidden = !e.every.checked; }
   f.querySelector(".steep").hidden = e.route.value !== "steep";
   f.querySelector("div.qr").hidden = !e.qr.checked;
@@ -198,12 +237,12 @@ function show() {
     : "Each picture stands where the photo was taken. It's made of four filaments, so you'll see shapes and shadows rather than fine detail. Photos with one clear subject work best.";
   if (kind !== "none" && !chosen.size && albums) suggest();
   f.querySelector(".magnets").hidden = e.mount.value !== "magnets";
-  f.elements.long.disabled = !!(f.elements.width.value || f.elements.depth.value);
+  if (scaled) f.elements.long.disabled = false; else f.elements.long.disabled = !!(f.elements.width.value || f.elements.depth.value);
 }
 
 function choices(form_) {
   const f = box.querySelector("form"), v = Object.fromEntries(new FormData(f)), flat = v.style === "profile";
-  return { kind: subject.kind, id: subject.ride && subject.ride.id, country: subject.country, show: subject.show, style: v.style, area: v.area, every: !!v.every, rim: v.rim,
+  return { kind: subject.kind, id: subject.ride && subject.ride.id, country: subject.country, show: subject.show, style: v.style, area: v.area, every: !!v.every, rim: v.rim, look: v.look, peaks: !!v.peaks, step: v.step, by: v.by, km: v.km ? v.km * (tools.metric ? 1 : 1.609344 / 2.54) : "", stretch: v.stretch,
     title: v.title, detail: v.detail, photos: !!v.photos, form: form_, layout: v.layout, tile: v.tile, keys: !!v.keys, long: v.long,
     width: flat ? v.pwidth : v.width, depth: v.depth, hill: v.hill, base: v.base, height: v.height, thick: v.thick, bedx: v.bedx, bedy: v.bedy,
     color: v.color, smooth: !!v.smooth, route: v.route, limit: v.limit, water: !!v.water, flags: !!v.flags, qr: !!v.qr && (form_ !== "preview" || /^https?:\/\/\S{3,}$/.test(v.address)), address: v.address, metric: tools.metric,
@@ -224,12 +263,12 @@ async function preview() {
   let busy = true;
   let data;
   try { data = await (await ask("preview")).arrayBuffer(); }
-  catch (e) { busy = false; if (mine === latest && box) { clear(); draw(); state.textContent = e.message; } return; }
+  catch (e) { busy = false; if (mine === latest && box) { clear(); draw(); state.textContent = e.message; box.querySelector("#space").textContent = box.querySelector("#view p").textContent = ""; } return; }
   busy = false;
   if (mine !== latest || !box) return;
   state.textContent = "";
   const n = new DataView(data).getUint32(0, true), head = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, n)));
-  tints = sets[!head.glue ? "plain" : head.sea ? "sea" : "land"];
+  last = head; tints = tintsFor(head, box.querySelector("form").elements.theme.value);
   const before = model ? model.userData.key : null;
   clear();
   model = new THREE.Group();
@@ -246,7 +285,8 @@ async function preview() {
   const [left, front] = head.from;
   for (const m of model.children) m.position.set(-left - w / 2, -front - h / 2, 0);
   if (!stands) model.rotation.x = -Math.PI / 2;
-  model.userData = { key: stands + "", span: Math.hypot(w, h + (head.tiles ? 70 : 0) + (head.parts.some(p => p.name === "QR code") ? 80 : 0)) };
+  model.userData = { stands, key: stands + "", span: Math.hypot(w, h + (head.tiles ? 70 : 0) + (head.parts.some(p => p.name === "QR code") ? 80 : 0)) };
+  model.userData.plain = model.userData.span; box.querySelector("#beside-box").hidden = stands;
   if (before !== model.userData.key) turn = stands ? { a: -.35, b: .18, far: 0 } : { a: -.45, b: .8, far: 0 };
   if (head.frames === "paper") for (const p of head.pictures) {                // show the photos in their frames
     const [a, b] = p.size, m = new THREE.Mesh(new THREE.PlaneGeometry(a, b), new THREE.MeshBasicMaterial({ color: 0xffffff }));
@@ -261,13 +301,20 @@ async function preview() {
     });
     model.add(m);
   }
+  if (!stands) measure(head, w, h);
   for (const [text, x, y, z_] of head.labels) model.add(tag(text, x - left - w / 2, y - front - h / 2, z_ + 4, head));
   scene.add(model);
   slots(head.parts, head.glue);
-  const inch = () => tools.metric ? "" : " (" + [w, h].map(x => (x / 25.4).toFixed(1)).join(" x ") + " in)";
-  let text = `${mm(w)} x ${mm(h)} mm${inch()}${head.tiles ? " put together" : ""}, ${mm(z)} mm ${stands ? "deep. Prints lying flat, then stands on its long edge." : "tall."}`;
-  if (head.tiles) text += ` ${head.tiles} tiles` + (head.plates ? ` on ${head.plates === 1 ? "one plate" : head.plates + " plates"}${head.glue || head.keys ? ", counting the extra pieces" : ""}.` : ".");
-  else if (head.glue && head.plates) text += ` Prints on ${head.plates} ${head.plates === 1 ? "plate" : "plates"}.`;
+  const inch = v => (v / 25.4).toFixed(1), across = (a, b) => tools.metric ? `${(a / 10).toFixed(1)} x ${(b / 10).toFixed(1)} cm` : `${inch(a)} x ${inch(b)} in`, one = v => tools.metric ? `${mm(v)} mm` : `${inch(v)} in`;
+  const [ww, wh, wz] = head.whole || head.size, hangs = choices().mount !== "none", more = [];
+  box.querySelector("#space").textContent = stands ? `${across(w, h)}, ${one(z)} deep` : `${across(w, h)}, ${hangs ? `sticks out ${one(wz)}` : `${one(wz)} tall`}`;
+  let text = `${mm(w)} x ${mm(h)} mm${head.tiles ? " when the tiles are together" : ""}.`;
+  if (stands) text += " Prints lying flat, then stands on its long edge.";
+  else if (head.tiles && wh > h + 10) text += ` With the title plaque below it: ${across(w, wh)}.`;
+  if (head.tiles) text += ` ${head.tiles} tiles`;
+  if (head.plates) text += `${head.tiles ? "," : " Prints"} on ${head.plates === 1 ? "one plate" : head.plates + " plates"}${head.bed ? ` of ${head.bed.join(" x ")} mm` : ""}${head.tiles && (head.glue || head.keys) ? ", counting the extra pieces" : ""}.`; else if (head.tiles) text += ".";
+  if (head.meters) text += tools.metric ? ` 1 cm is ${near(head.meters / 100)} km.` : ` 1 inch is ${near(head.meters * 25.4 / 1609.344)} miles.`;
+  if (head.uncovered) text = "The map of forests and fields isn't answering, so this shows bands by height for now. " + text;
   if (head.stretch) text += head.stretch > 1.15 ? ` Hills are ${head.stretch} times taller than life, so you can feel them.` : " Hills are close to true height.";
   if (head.rides && choices().area === "rides") text += ` Shows ${tools.num(head.rides)} of ${tools.shared ? "these" : "your"} rides.`;
   const want = choices();
@@ -278,10 +325,11 @@ async function preview() {
   const f = box.querySelector("form").elements;
   f.width.placeholder = mm(w); f.depth.placeholder = mm(h); f.height.placeholder = mm(h);
   if (!stands) { f.hill.placeholder = mm(head.hill); f.base.placeholder = mm(head.base); }
-  box.querySelector("#auto").textContent = f.width.value && f.depth.value ? "The map shows extra land where your sizes are wider than the route."
+  f.stretch.placeholder = head.stretch || ""; f.step.placeholder = head.step || "";
+  box.querySelector("#auto").textContent = f.by.value === "scale" ? "Leave a box empty to have it worked out for you." : f.width.value && f.depth.value ? "The map shows extra land where your sizes are wider than the route."
     : head.tiles && f.layout.value === "hex" ? "Hexagons reach a little past the map's edge. Leave a box empty to have it worked out for you." : "Leave a box empty to have it worked out for you.";
   box.querySelector("#view p").textContent = text;
-  box.querySelector("#credit").replaceChildren("Heights: ", ...(head.source === "Mapterhorn" ? [tools.el("a", { href: "https://mapterhorn.com/attribution", target: "_blank", rel: "noopener", textContent: "© Mapterhorn" })] : [head.source || ""]), head.source ? ". Water and passes: " : "", ...(head.source ? [tools.el("a", { href: "https://www.openstreetmap.org/copyright", target: "_blank", rel: "noopener", textContent: "© OpenStreetMap contributors" }), "."] : []));
+  box.querySelector("#credit").replaceChildren("Heights: ", ...(head.source === "Mapterhorn" ? [tools.el("a", { href: "https://mapterhorn.com/attribution", target: "_blank", rel: "noopener", textContent: "© Mapterhorn" })] : [head.source || ""]), head.source ? ". Water and passes: " : "", ...(head.source ? [tools.el("a", { href: "https://www.openstreetmap.org/copyright", target: "_blank", rel: "noopener", textContent: "© OpenStreetMap contributors" }), "."] : []), ...(head.look === "cover" ? [" Land cover: ", tools.el("a", { href: "https://worldcover2021.esa.int", target: "_blank", rel: "noopener", textContent: "© ESA WorldCover project" }), " / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium."] : []));
   box.querySelector("#credit").hidden = !head.source;
   note(head.problem || (head.tower === false ? "This fills the bed, so there's no room for a prime tower. It's turned off in the file." : ""));
   draw();
@@ -313,6 +361,47 @@ function soften(g) {
   return s;
 }
 
+// Repaints the model and the filament list in the chosen theme
+function paint() {
+  if (!last || !model) return;
+  tints = tintsFor(last, box.querySelector("form").elements.theme.value);
+  for (const m of model.children) if (m.userData.slot) m.material.color.set(tints[m.userData.slot]);
+  slots(last.parts, last.glue); draw();
+}
+
+const near = v => String(v < 1 ? Math.round(v * 100) / 100 : v < 20 ? Math.round(v * 10) / 10 : Math.round(v));
+
+// Arrows with sizes along two sides of the map, and something familiar beside it
+function measure(head, w, h) {
+  const old = model.userData.extra, G = model.userData.extra = new THREE.Group();
+  if (old) { model.remove(old); old.traverse(m => { if (m.material) { if (m.material.map) m.material.map.dispose(); m.material.dispose(); } if (m.geometry && !m.isSprite) m.geometry.dispose(); }); }
+  model.add(G); model.position.x = 0; model.userData.span = model.userData.plain;
+  const ink = new THREE.LineBasicMaterial({ color: 0x14304a }), size = Math.max(w, h), off = size * .06, tip = size * .014, say = v => tools.metric ? (v / 10).toFixed(1) + " cm" : (v / 25.4).toFixed(1) + " in";
+  const line = pts => { const l = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts.map(p => new THREE.Vector3(...p, .3))), ink); G.add(l); };
+  const x0 = -w / 2, x1 = w / 2, y0 = -h / 2, y1 = h / 2, bx = x1 + off, by = y1 + off;      // behind and to the right, clear of the title
+  line([[x0, by], [x1, by], [x0, by], [x0 + tip, by + tip], [x0, by], [x0 + tip, by - tip], [x1, by], [x1 - tip, by + tip], [x1, by], [x1 - tip, by - tip], [x0, by - tip * 1.6], [x0, by + tip * 1.6], [x1, by - tip * 1.6], [x1, by + tip * 1.6]]);
+  line([[bx, y0], [bx, y1], [bx, y0], [bx + tip, y0 + tip], [bx, y0], [bx - tip, y0 + tip], [bx, y1], [bx + tip, y1 - tip], [bx, y1], [bx - tip, y1 - tip], [bx - tip * 1.6, y0], [bx + tip * 1.6, y0], [bx - tip * 1.6, y1], [bx + tip * 1.6, y1]]);
+  G.add(words(say(w), 0, by, size), words(say(h), bx, 0, size));
+  const asked = box.querySelector("#beside").value, pickd = asked !== "auto" ? asked : size < 240 ? "phone" : size < 650 ? "paper" : "wheel", thing = THINGS[pickd] && THINGS[pickd](!tools.metric);
+  if (!thing) return;
+  const [name, a, b, r] = thing, s = new THREE.Shape(), X = x0 - off - a, Y = -b / 2, q = Math.max(.01, r);
+  s.moveTo(X + q, Y); s.lineTo(X + a - q, Y); s.absarc(X + a - q, Y + q, q, -Math.PI / 2, 0); s.lineTo(X + a, Y + b - q); s.absarc(X + a - q, Y + b - q, q, 0, Math.PI / 2); s.lineTo(X + q, Y + b); s.absarc(X + q, Y + b - q, q, Math.PI / 2, Math.PI); s.lineTo(X, Y + q); s.absarc(X + q, Y + q, q, Math.PI, Math.PI * 1.5);
+  if (pickd === "wheel") { const hole = new THREE.Path(); hole.absarc(X + r, Y + r, r - 26, 0, Math.PI * 2, true); s.holes.push(hole); }
+  const flat = new THREE.Mesh(new THREE.ShapeGeometry(s, 40), new THREE.MeshBasicMaterial({ color: pickd === "phone" || pickd === "wheel" ? 0x3a4a57 : 0xffffff })); flat.position.z = .2; G.add(flat);
+  G.add(words(name, X + a / 2, 0, Math.max(size, b)));
+  model.userData.span = Math.hypot(w + (a + off) * 2, Math.max(h + (head.tiles ? 70 : 0), b)) * .78; model.position.x = (a + off) / 2;
+}
+
+// A line of text that always faces you
+function words(text, x, y, size) {
+  const c = document.createElement("canvas"), g = c.getContext("2d"), font = "700 40px Overpass, sans-serif"; g.font = font;
+  const wide = Math.ceil(g.measureText(text).width) + 28; c.width = wide; c.height = 60;
+  g.font = font; g.fillStyle = "rgba(255,255,255,.94)"; g.fillRect(0, 0, wide, 60); g.fillStyle = "#14304a"; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(text, wide / 2, 33);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false })); s.material.map.colorSpace = THREE.SRGBColorSpace;
+  s.scale.set(size * .052 * wide / 60, size * .052, 1); const at = new THREE.Group(); at.add(s); s.position.set(x, y, 1); s.renderOrder = 2;
+  return at;
+}
+
 const mm = v => String(Math.round(v * 10) / 10);
 const note = t => { box.querySelector("#note").textContent = t; };
 
@@ -333,13 +422,14 @@ function slots(parts, glued) {
   const { el } = tools, f = box.querySelector("#slots"), by = new Map();
   for (const p of parts) if (!(by.get(p.slot) || []).includes(p.name)) by.set(p.slot, [...(by.get(p.slot) || []), p.name]);
   const row = ([slot, names]) => el("label", { className: "slot" },
-    el("input", { type: "color", value: tints[slot], oninput: e => { tints[slot] = e.target.value; try { localStorage.setItem("tint-sets", JSON.stringify(sets)); } catch {} for (const m of model ? model.children : []) if (m.userData.slot === slot) m.material.color.set(tints[slot]); draw(); } }),
+    el("input", { type: "color", value: tints[slot], oninput: e => { tints[slot] = e.target.value; (mine_[tintKey] ||= {})[slot] = e.target.value; try { localStorage.setItem("tints-by-theme", JSON.stringify(mine_)); } catch {} f.querySelector("#undo").hidden = false; for (const m of model ? model.children : []) if (m.userData.slot === slot) m.material.color.set(tints[slot]); draw(); } }),
     slot > 9 && slot < 14 ? names[0] : names.join(", ").replace(/, ([A-Z])(?=[a-z])/g, (_, c) => ", " + c.toLowerCase()), el("span", { className: "quiet", textContent: "Slot " + (slot > 13 ? slot - 13 : slot > 9 ? slot - 9 : slot > 8 ? 1 : slot > 4 ? slot - 4 : slot) }));
   // Days share four colors, so their names are too many to list
   for (const [slot, names] of by) if (slot > 9 && slot < 14) by.set(slot, [tools.shared ? (names.length > 2 ? names.slice(0, 2).join("; ") + `; and ${names.length - 2} more` : names.join("; ")) : names.length > 3 ? names.map(x => x.split(",")[0].replace("Day ", "")).join(", ").replace(/^/, "Days ") : names.join("; ")]);
   const all = [...by].sort((a, b) => a[0] - b[0]), part = (low, high, title) => { const some = all.filter(x => x[0] >= low && x[0] <= high); return some.length ? [el("span", { className: "name also", textContent: title }), ...some.map(row)] : []; };
   f.replaceChildren(el("legend", { textContent: glued ? "Filament for the terrain" : "Filament" }), ...all.filter(x => x[0] <= 4).map(row),
-    ...part(10, 13, tools.shared ? "Filament for the rides" : "Filament for the days"), ...part(5, 8, glued && by.has(10) ? "Filament for the title" + ([...by.values()].flat().includes("Flags") ? " and flags" : "") : "Filament for the route and title"), ...part(9, 9, "Filament for the lakes"), ...part(14, 17, "Filament for the pictures"));
+    ...part(10, 13, tools.shared ? "Filament for the rides" : "Filament for the days"), ...part(5, 8, glued && by.has(10) ? "Filament for the title" + ([...by.values()].flat().includes("Flags") ? " and flags" : "") : "Filament for the route and title"), ...part(9, 9, "Filament for the lakes"), ...part(14, 17, "Filament for the pictures"),
+    el("button", { type: "button", className: "link", id: "undo", hidden: !mine_[tintKey], textContent: "Go back to this theme's own colors", onclick: () => { delete mine_[tintKey]; try { localStorage.setItem("tints-by-theme", JSON.stringify(mine_)); } catch {} paint(); } }));
 }
 
 async function save(form_, kind) {
